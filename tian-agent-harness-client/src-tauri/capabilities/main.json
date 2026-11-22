@@ -1,0 +1,25 @@
+{
+  "identifier": "main",
+  "description": "Allow the main local window to use the fixed Java API, diagnostics and its authorized Windows AppContainer workspace.",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "allow-check-health",
+    "allow-java-access",
+    "allow-configure-java",
+    "allow-java-call",
+    "allow-desktop-diagnostics",
+    "allow-load-workbench",
+    "allow-save-workbench-session",
+    "allow-delete-workbench-session",
+    "allow-run-agent",
+    "allow-cancel-agent",
+    "allow-check-native-sandbox",
+    "allow-select-workspace",
+    "allow-get-active-sandbox",
+    "allow-release-workspace",
+    "allow-exec-in-sandbox",
+    "allow-list-sandbox-files"
+  ]
+}

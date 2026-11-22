@@ -1,2 +1,0 @@
-Tian Agent 工作台
-Spring Boot ${spring-boot.version}
