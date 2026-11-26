@@ -1,12 +1,13 @@
 package com.tianaiagent.domain.agent.service;
 
+import com.tianaiagent.domain.agent.service.advisor.ModelLoggingAdvisor;
+
 import com.tianaiagent.domain.conversation.service.ConversationScope;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.tianaiagent.domain.agent.service.MyLoggerAdvisor;
 import com.tianaiagent.domain.medical.service.MedicalAgentService;
-import com.tianaiagent.domain.medical.service.MedicalIntentRouter;
+import com.tianaiagent.domain.medical.service.IMedicalIntentRoutingService;
 import com.tianaiagent.domain.medical.service.MedicalSafetyService;
 import com.tianaiagent.domain.task.service.AsyncTaskCenter;
 import com.tianaiagent.domain.task.model.aggregate.TaskRecord;
@@ -34,7 +35,7 @@ import static com.tianaiagent.domain.agent.model.valobj.WorkflowModels.*;
 
 /** LLM 动态 Planner -> Executor -> Reviewer 工作流。 */
 @Service
-public class AgentWorkflowService {
+public class AgentWorkflowService implements IAgentWorkflowService {
     private static final int MAX_PLAN_STEPS = 5;
     private static final int MAX_ITERATIONS = 2;
     private static final int MAX_CONTEXT_CHARS = 24_000;
@@ -72,7 +73,7 @@ public class AgentWorkflowService {
     private final AsyncTaskCenter taskCenter;
     private final MedicalAgentService agentService;
     private final MedicalSafetyService safetyService;
-    private final MedicalIntentRouter intentRouter;
+    private final IMedicalIntentRoutingService intentRouter;
     private final ChatClient workflowChatClient;
     private final ObjectMapper objectMapper;
     private final AsyncTaskExecutor workflowStepExecutor;
@@ -80,7 +81,7 @@ public class AgentWorkflowService {
     public AgentWorkflowService(AsyncTaskCenter taskCenter,
                                 MedicalAgentService agentService,
                                 MedicalSafetyService safetyService,
-                                MedicalIntentRouter intentRouter,
+                                IMedicalIntentRoutingService intentRouter,
                                 @Qualifier("dashscopeChatModel") ChatModel chatModel,
                                 ObjectMapper objectMapper,
                                 @Qualifier("workflowStepExecutor") AsyncTaskExecutor workflowStepExecutor) {
@@ -88,8 +89,8 @@ public class AgentWorkflowService {
         this.agentService = agentService;
         this.safetyService = safetyService;
         this.intentRouter = intentRouter;
-        this.workflowChatClient = ChatClient.builder(chatModel)
-                .defaultAdvisors(new MyLoggerAdvisor()).build();
+        this.workflowChatClient = ModelLoggingAdvisor.builder(chatModel)
+                .build();
         this.objectMapper = objectMapper;
         this.workflowStepExecutor = workflowStepExecutor;
     }
@@ -135,7 +136,8 @@ public class AgentWorkflowService {
             if (risk.emergency()) return emergencyResult(objective, risk);
         }
         var route = AgentRunContext.stage("意图识别", () -> intentRouter.route(objective, List.of(), medical));
-        String routeHint = intentRouter.routingHint(route) + agentService.memoryContext(chatId, objective);
+        String routeHint = intentRouter.routingHint(route) + agentService.memoryContext(chatId, objective)
+                + java.util.Objects.toString(agentService.attachmentContext(chatId), "");
         boolean requiresMedicalReview = medical && requiresProfessionalReview(objective);
         String modelObjective = AgentPresetService.withSkillInstructions(objective, skillInstructions);
 
@@ -149,7 +151,7 @@ public class AgentWorkflowService {
             context.update(iteration == 1 ? 10 : 55, "LLM 动态规划",
                     iteration == 1 ? "Planner 正在拆解用户目标" : "Planner 正在根据审查意见重规划");
             plan = createPlan(objective, modelObjective, routeHint, feedback, medical);
-            executions = executePlan(context, objective, plan, iteration, spaceId, medical, skillInstructions);
+            executions = executePlan(context, objective, plan, iteration, spaceId, medical, skillInstructions, chatId);
 
             context.update(iteration == 1 ? 65 : 82, "结果整合", "正在整合动态步骤的执行结果");
             result = synthesize(modelObjective, plan, executions);
@@ -193,7 +195,7 @@ public class AgentWorkflowService {
 
     private List<StepExecution> executePlan(AsyncTaskCenter.TaskContext context, String objective,
                                             WorkflowPlan plan, int iteration, String spaceId, boolean medical,
-                                            String skillInstructions) throws Exception {
+                                            String skillInstructions, String attachmentChatId) throws Exception {
         Map<String, WorkflowStep> pending = new LinkedHashMap<>();
         plan.steps().forEach(step -> pending.put(step.id(), step));
         Map<String, StepExecution> completed = new LinkedHashMap<>();
@@ -216,7 +218,7 @@ public class AgentWorkflowService {
             Map<String, StepExecution> completedSnapshot = Map.copyOf(completed);
             List<Future<StepExecution>> futures = ready.stream()
                     .map(step -> workflowStepExecutor.submit(
-                            () -> executeStep(objective, step, completedSnapshot, spaceId, medical, skillInstructions)))
+                            () -> executeStep(objective, step, completedSnapshot, spaceId, medical, skillInstructions, attachmentChatId)))
                     .toList();
             List<StepExecution> batchResults;
             try {
@@ -246,7 +248,7 @@ public class AgentWorkflowService {
 
     private StepExecution executeStep(String objective, WorkflowStep step,
                                       Map<String, StepExecution> completed, String spaceId, boolean medical,
-                                      String skillInstructions) {
+                                      String skillInstructions, String attachmentChatId) {
         List<StepExecution> dependencyResults = step.dependsOn().stream()
                 .map(completed::get).filter(java.util.Objects::nonNull)
                 .sorted(Comparator.comparingInt(StepExecution::order)).toList();
@@ -259,7 +261,9 @@ public class AgentWorkflowService {
                 依赖步骤结果：%s
                 """.formatted(objective, step.order(), step.id(), step.role(), step.description(),
                 step.successCriteria(), clip(asJson(dependencyResults)));
-        String stepResult = AgentRunContext.stage("Executor " + step.order(), () -> skillInstructions.isEmpty()
+        String stepResult = AgentRunContext.stage("Executor " + step.order(), () -> !java.util.Objects.toString(agentService.attachmentContext(attachmentChatId), "").isBlank()
+                ? agentService.executeTask(prompt, spaceId, medical, skillInstructions, attachmentChatId)
+                : skillInstructions.isEmpty()
                 ? agentService.executeTask(prompt, spaceId, medical)
                 : agentService.executeTask(prompt, spaceId, medical, skillInstructions));
         if (stepResult == null || stepResult.isBlank() || stepResult.startsWith("执行错误")) {

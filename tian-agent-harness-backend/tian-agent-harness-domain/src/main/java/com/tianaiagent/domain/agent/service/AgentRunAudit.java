@@ -1,5 +1,9 @@
 package com.tianaiagent.domain.agent.service;
 
+import com.tianaiagent.domain.agent.adapter.repository.HarnessRevisionRepository;
+import com.tianaiagent.domain.agent.model.entity.HarnessRevisionEntity;
+import org.springframework.beans.factory.annotation.Autowired;
+
 import com.tianaiagent.domain.agent.adapter.repository.AgentRunRepository;
 import com.tianaiagent.domain.agent.model.entity.AgentRun;
 import com.tianaiagent.domain.agent.model.entity.ToolAuditRecord;
@@ -30,6 +34,8 @@ public class AgentRunAudit {
     private static final int MAX_EVENTS = 1000;
     private static final int MAX_KNOWLEDGE_SOURCES = 80;
     private final AgentRunRepository repository;
+    @Autowired(required = false)
+    private HarnessRevisionRepository harnessRevisions;
     private final ConcurrentHashMap<String, Run> active = new ConcurrentHashMap<>();
 
     public AgentRunAudit(AgentRunRepository repository) { this.repository = repository; }
@@ -114,6 +120,7 @@ public class AgentRunAudit {
         private final String parentRunId;
         private final String traceId;
         private final String modelProviderId;
+        private final HarnessRevisionEntity harnessRevision;
         private final Run parent;
         private final List<AgentRun.Event> events = new ArrayList<>();
         private final Map<String, KnowledgeSource> knowledgeSources = new LinkedHashMap<>();
@@ -198,11 +205,15 @@ public class AgentRunAudit {
             this.traceId = parent == null ? id : parent.traceId;
             this.modelProviderId = modelProviderId;
             this.parent = parent;
+            this.harnessRevision = parent != null ? parent.harnessRevision
+                    : harnessRevisions == null ? HarnessRevisionEntity.State.initial().active()
+                    : harnessRevisions.read(ownerId).active();
         }
 
         public String id() { return id; }
         public String ownerId() { return ownerId; }
         public String modelProviderId() { return modelProviderId; }
+        public HarnessRevisionEntity harnessRevision() { return harnessRevision; }
 
         public synchronized String recordKnowledgeSource(String id, String source, String excerpt) {
             var existing = knowledgeSources.get(id);

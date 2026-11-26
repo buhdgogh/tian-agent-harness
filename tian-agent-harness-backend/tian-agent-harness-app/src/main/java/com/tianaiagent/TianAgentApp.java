@@ -13,11 +13,11 @@ import java.nio.charset.StandardCharsets;
         DashScopeChatAutoConfiguration.class, DashScopeEmbeddingAutoConfiguration.class, DashScopeImageAutoConfiguration.class,
         DashScopeAudioSpeechAutoConfiguration.class, DashScopeAudioTranscriptionAutoConfiguration.class,
         DashScopeRerankAutoConfiguration.class, DashScopeAgentAutoConfiguration.class})
-public class TianAiAgentAdminApplication {
+public class TianAgentApp {
     public static void main(String[] args) {
         System.setOut(new PrintStream(System.out, true, StandardCharsets.UTF_8));
         System.setErr(new PrintStream(System.err, true, StandardCharsets.UTF_8));
-        SpringApplication.run(TianAiAgentAdminApplication.class, args);
+        SpringApplication.run(TianAgentApp.class, args);
         System.out.println("Tian Agent Harness 工作台已启动");
     }
 }

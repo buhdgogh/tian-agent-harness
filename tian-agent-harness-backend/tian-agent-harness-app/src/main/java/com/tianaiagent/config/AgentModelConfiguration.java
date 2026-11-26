@@ -1,5 +1,9 @@
 package com.tianaiagent.config;
 
+import com.tianaiagent.domain.agent.service.middleware.AgentMiddlewarePipeline;
+import com.tianaiagent.domain.agent.service.middleware.ModelMiddleware;
+import com.tianaiagent.domain.agent.service.middleware.ToolMiddleware;
+
 import com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeChatProperties;
 import com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeConnectionProperties;
 import com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeConnectionUtils;
@@ -12,6 +16,7 @@ import com.tianaiagent.domain.agent.adapter.repository.ModelProviderStore;
 import com.tianaiagent.domain.agent.model.valobj.ModelProvider;
 import com.tianaiagent.domain.agent.service.ModelProviderSettingsService;
 import com.tianaiagent.infrastructure.gateway.model.RoutedChatModel;
+import com.tianaiagent.infrastructure.gateway.model.PromptBudgetGuard;
 import com.tianaiagent.infrastructure.gateway.model.OpenCodeChatModel;
 import org.springframework.ai.model.tool.ToolCallingManager;
 import org.springframework.ai.embedding.EmbeddingModel;
@@ -56,12 +61,24 @@ import java.util.function.Predicate;
 @EnableConfigurationProperties({AgentModelProperties.class, DashScopeChatProperties.class,
         DashScopeConnectionProperties.class, DashScopeEmbeddingProperties.class, PromptBudgetProperties.class})
 class AgentModelConfiguration {
+    @Bean
+    PromptBudgetGuard promptBudgetGuard(PromptBudgetProperties properties) { return properties.guard(); }
+
+    @Bean
+    AgentMiddlewarePipeline agentMiddlewarePipeline(
+            List<ModelMiddleware> models,
+            ObjectProvider<ToolMiddleware> tools,
+            PromptBudgetGuard budget) {
+        return new AgentMiddlewarePipeline(models, tools.orderedStream().toList(), budget);
+    }
+
     private static final String BEIJING_WORKSPACE_EMBEDDING_ORIGIN = "https://*.cn-beijing.maas.aliyuncs.com";
 
     @Bean(name = {"routedChatModel", "dashscopeChatModel"})
     @Primary
-    RoutedChatModel routedChatModel(AgentModelProperties config, ModelTargets targets, PromptBudgetProperties budget) {
-        return new RoutedChatModel(targets.defaults(), config.timeout(), config.cooldown(), budget.guard());
+    RoutedChatModel routedChatModel(AgentModelProperties config, ModelTargets targets,
+                                    AgentMiddlewarePipeline middleware) {
+        return new RoutedChatModel(targets.defaults(), config.timeout(), config.cooldown(), middleware);
     }
 
     @Bean

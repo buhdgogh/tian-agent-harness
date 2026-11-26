@@ -32,6 +32,47 @@ class LayeredMemoryServiceTest {
     private final ChatModel model = mock(ChatModel.class);
 
     @Test
+    void attachmentConversationsKeepSummariesLocalAndNeverUpdateSharedProfilesOrSemanticMemory() {
+        var attachments = mock(SessionAttachmentService.class);
+        when(attachments.privacyMonitor(anyString())).thenReturn(new Object());
+        when(attachments.isPrivateConversation("chat1")).thenReturn(true);
+        when(recent.get("chat1")).thenReturn(asciiHistory(47_932));
+        summaryResponse();
+        var service = service(Optional.of(semantic), true);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "sessionAttachments", attachments);
+        service.scheduleCompaction("medical-agent", "chat1", recent);
+        verify(summaries).save(argThat(summary -> summary.memoryKey().equals("medical-agent:chat1")));
+        verifyNoInteractions(semantic, profiles);
+
+        when(summaries.find("medical-agent:chat1")).thenReturn(Optional.of(
+                new ConversationSummaryStore.Summary("medical-agent:chat1", "附件中的私有信息", List.of(), 2, "now")));
+        assertThat(service.context("medical-agent", "chat1", "分析附件")).contains("附件中的私有信息");
+        assertThat(service.context("medical-agent", "chat2", "之前上传过什么")).doesNotContain("附件中的私有信息");
+        verify(semantic, never()).upsert(anyString(), anyString(), anyString(), anyMap());
+        verify(profiles, never()).merge(anyString(), any());
+    }
+
+    @Test
+    void uploadDuringCompactionCannotExportAttachmentSummaryToSharedMemory() {
+        var attachments = mock(SessionAttachmentService.class);
+        when(attachments.privacyMonitor(anyString())).thenReturn(new Object());
+        var privateSession = new java.util.concurrent.atomic.AtomicBoolean(false);
+        when(attachments.isPrivateConversation("chat1")).thenAnswer(ignored -> privateSession.get());
+        when(recent.get("chat1")).thenReturn(asciiHistory(47_932));
+        when(model.call(any(Prompt.class))).thenAnswer(ignored -> {
+            privateSession.set(true);
+            return new ChatResponse(List.of(new Generation(new AssistantMessage(
+                    "{\"summary\":\"private document result\",\"facts\":{\"occupation\":\"private\"},\"preferences\":{}}"))));
+        });
+        var service = service(Optional.of(semantic), true);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "sessionAttachments", attachments);
+        service.scheduleCompaction("medical-agent", "chat1", recent);
+        verify(summaries).save(any());
+        verify(semantic, never()).upsert(anyString(), anyString(), anyString(), anyMap());
+        verify(profiles, never()).merge(anyString(), any());
+    }
+
+    @Test
     void restoresExactConversationSummaryWithoutVectorSearchAndFiltersProfileFields() {
         when(summaries.find("medical-agent:chat1")).thenReturn(Optional.of(
                 new ConversationSummaryStore.Summary("medical-agent:chat1", "已创建 Maven 工程", List.of(), 8, "2026-01-01T00:00:00Z")));

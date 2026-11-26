@@ -23,7 +23,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.FutureTask;
 
 /**
- * 同步任务
+ * 异步任务调度与状态管理。
  */
 @Service
 public class AsyncTaskCenter {
@@ -56,17 +56,28 @@ public class AsyncTaskCenter {
         // 之所以包装为 FutureTask 是因为我们需要线程池并发执行 → Runnable
         // 还需要在执行该任务的时候操作该任务：查询进度、取消任务或等待结果
         FutureTask<Void> future = new FutureTask<>(() -> {
-            if ((type == TaskType.AGENT_WORKFLOW || type == TaskType.WIKI_COMPILE) && agentRunAudit != null) {
-                var run = agentRunAudit.start(task.getOwnerId(), type == TaskType.WIKI_COMPILE ? "WIKI_COMPILE" : "WORKFLOW", task.getId());
-                try {
-                    AgentRunContext.within(run, () -> { runTask(task, work); return null; });
-                } finally {
-                    String status;
-                    synchronized (task) { status = task.getStatus().name(); }
-                    run.finish(status);
+            try {
+                if ((type == TaskType.AGENT_WORKFLOW || type == TaskType.WIKI_COMPILE) && agentRunAudit != null) {
+                    var run = agentRunAudit.start(task.getOwnerId(), type == TaskType.WIKI_COMPILE ? "WIKI_COMPILE" : "WORKFLOW", task.getId());
+                    try {
+                        AgentRunContext.within(run, () -> { runTask(task, work); return null; });
+                    } finally {
+                        String status;
+                        synchronized (task) { status = task.getStatus().name(); }
+                        run.finish(status);
+                    }
+                } else {
+                    runTask(task, work);
                 }
-            } else {
-                runTask(task, work);
+            } catch (RuntimeException e) {
+                synchronized (task) {
+                    if (task.fail(e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage(), Instant.now().toString())) {
+                        appendEvent(task, "执行失败: " + task.getError());
+                        persist(task);
+                    }
+                }
+            } finally {
+                running.remove(taskId);
             }
             return null;
         });
@@ -107,8 +118,6 @@ public class AsyncTaskCenter {
                     persist(task);
                 }
             }
-        } finally {
-            running.remove(task.getId());
         }
     }
 
@@ -193,6 +202,19 @@ public class AsyncTaskCenter {
         private final TaskRecord task;
         private TaskContext(TaskRecord task) { this.task = task; }
         public String taskId() { return task.getId(); }
+        /** Publication and completion share the cancellation lock. */
+        public <T> T complete(java.util.function.Supplier<T> commit) {
+            synchronized (task) {
+                if (Thread.currentThread().isInterrupted() || task.getStatus() != TaskStatus.RUNNING) {
+                    throw new java.util.concurrent.CancellationException("任务已取消");
+                }
+                T result = commit.get();
+                task.complete(result, Instant.now().toString());
+                appendEvent(task, "任务执行完成");
+                persist(task);
+                return result;
+            }
+        }
         public void update(int progress, String stage, String event) throws InterruptedException {
             synchronized (task) {
                 if (Thread.currentThread().isInterrupted() || task.getStatus() != TaskStatus.RUNNING) {

@@ -8,6 +8,7 @@ import { useSessionStore } from '../stores/sessions'
 import { useWorkspaceStore } from '../stores/workspace'
 import MarkdownMessage from '../components/MarkdownMessage.vue'
 import ModelUsage from '../components/ModelUsage.vue'
+import SessionAttachments from '../components/SessionAttachments.vue'
 import { conversationContext } from '../utils/conversationContext'
 
 const props = defineProps<{ knowledgeOnly?: boolean }>()
@@ -26,6 +27,7 @@ const composer = ref<HTMLTextAreaElement>()
 const messageList = ref<HTMLDivElement>()
 const draft = ref('')
 const notice = ref('')
+const attachments = ref<InstanceType<typeof SessionAttachments>>()
 const javaNotice = ref('')
 const loadingJava = ref(false)
 const creatingWorkspaceChat = ref(false)
@@ -327,7 +329,18 @@ async function stopAnswer(id = chatId.value) {
   try { await api.cancelAgent(request.id) }
   catch (error) { if (chatId.value === id) notice.value = errorText(error) }
 }
+async function ensureAttachmentSession(): Promise<string> {
+  if (!sessions.canSave()) throw new Error('桌面会话库未连接，请先恢复存储。')
+  const session = sessions.ensure({ id: chatId.value, title: '附件会话', spaceId: spaceId.value, knowledgeOnly: props.knowledgeOnly })
+  await sessions.save(session.id)
+  return session.sharedChatId || session.id
+}
+function attachmentUploaded() {
+  const session = currentSession.value
+  if (session) { session.sharedChatId ||= session.id; sessions.schedule(session.id) }
+}
 async function send(target?: api.WorkspaceTargetRequest) {
+  if (attachments.value?.pending) { notice.value = '请等待附件上传或解析完成后再发送。'; return }
   const message = draft.value
   const compact = message.trim()
   if (busy.value || loadingHistory.value || (!props.knowledgeOnly && location.value.pending) || !compact) return
@@ -356,8 +369,8 @@ async function send(target?: api.WorkspaceTargetRequest) {
   const chosenSkills = [...skillIds.value]
   const recentRequests = canRouteWorkspace ? thread.filter(item => item.role === 'user').slice(-3).map(item => item.content.slice(0, 700)) : undefined
   const recentMessages = canRouteWorkspace ? conversationContext(thread) : undefined
-  if (!thread.length && !session.sharedChatId) {
-    session.title = compact.slice(0, 32)
+  if (!thread.length) {
+    if (!session.sharedChatId) session.title = compact.slice(0, 32)
     session.spaceId = spaceId.value
   }
   if (!props.knowledgeOnly && !session.workspacePath && workspaceState.path) session.workspacePath = workspaceState.path
@@ -552,13 +565,13 @@ watch(visibleSessions, items => {
             · {{ item.targetWorkspace.commands ? '允许命令' : '禁止命令' }}
           </p>
           <p v-if="item.cleanupWarning" class="error" role="alert">{{ item.cleanupWarning }}</p>
-          <MarkdownMessage v-if="item.role === 'assistant' && item.content.trim()" :content="item.content" />
-          <p v-else-if="item.content.trim()" class="message-text">{{ item.content.trimEnd() }}</p>
-          <p v-if="item.outcomeDetail" class="muted">{{ item.outcomeDetail }}</p>
-          <p v-if="item.receipts?.length && (!item.content.trim() || item.outcome !== 'completed')" class="message-text">
-            {{ confirmedResult(item.receipts) }}
-          </p>
+          <RouterLink v-if="item.taskId" :to="{ path: '/agent-runs', query: { taskId: item.taskId } }">查看关联任务</RouterLink>
+          <RouterLink v-else-if="item.runId" :to="{ path: '/agent-runs', query: { runId: item.runId } }">查看本次运行</RouterLink>
           <p v-if="busy && item === messages.at(-1)" class="row muted" role="status"><span class="spinner" aria-hidden="true"></span>{{ phase }}</p>
+          <details v-if="item.steps?.length" :open="busy && item === messages.at(-1) && !item.workspace">
+            <summary>执行路径</summary>
+            <ol><li v-for="(step, index) in item.steps" :key="index">{{ step }}</li></ol>
+          </details>
           <details v-if="item.receipts?.length">
             <summary>查看执行详情（{{ item.receipts.length }}）</summary>
             <ul class="receipt-list">
@@ -570,10 +583,12 @@ watch(visibleSessions, items => {
               </li>
             </ul>
           </details>
-          <details v-if="item.steps?.length" :open="busy && item === messages.at(-1) && !item.workspace">
-            <summary>执行路径</summary>
-            <ol><li v-for="(step, index) in item.steps" :key="index">{{ step }}</li></ol>
-          </details>
+          <MarkdownMessage v-if="item.role === 'assistant' && item.content.trim()" :content="item.content" />
+          <p v-else-if="item.content.trim()" class="message-text">{{ item.content.trimEnd() }}</p>
+          <p v-if="item.outcomeDetail" class="muted">{{ item.outcomeDetail }}</p>
+          <p v-if="item.receipts?.length && (!item.content.trim() || item.outcome !== 'completed')" class="message-text">
+            {{ confirmedResult(item.receipts) }}
+          </p>
           <details v-if="item.sources?.length" class="message-sources">
             <summary>知识库来源（{{ item.sources.length }}）</summary>
             <div class="stack">
@@ -583,12 +598,12 @@ watch(visibleSessions, items => {
               </blockquote>
             </div>
           </details>
-          <RouterLink v-if="item.taskId" :to="{ path: '/agent-runs', query: { taskId: item.taskId } }">查看关联任务</RouterLink>
-          <RouterLink v-else-if="item.runId" :to="{ path: '/agent-runs', query: { runId: item.runId } }">查看本次运行</RouterLink>
         </article>
       </div>
       <div class="composer-area">
         <form class="agent-composer" @submit.prevent="targetDialog ? undefined : send()">
+          <SessionAttachments ref="attachments" :chat-id="currentSession?.sharedChatId || chatId" :space-id="spaceId"
+            :ensure-chat-id="ensureAttachmentSession" :disabled="busy || loadingHistory || !sessions.canSave()" @uploaded="attachmentUploaded" />
           <div v-if="matchingPrompts.length" class="prompt-picker row" aria-label="可插入的 Prompt">
             <button v-for="prompt in matchingPrompts" :key="prompt.id" type="button" @click="insertPrompt(prompt)">{{ prompt.name }}</button>
           </div>
@@ -651,7 +666,7 @@ watch(visibleSessions, items => {
             </div>
             <button v-if="busy && !localBusy" class="send-action" type="button" @click="stopAnswer()">停止等待</button>
             <button v-else-if="busy" class="send-action" type="button" disabled>沙箱执行中</button>
-            <button v-else type="submit" class="send-action primary" :disabled="loadingHistory || !!targetDialog || !draft.trim() || (knowledgeOnly ? !selectedSpace : !!location.pending)"
+            <button v-else type="submit" class="send-action primary" :disabled="attachments?.pending || loadingHistory || !!targetDialog || !draft.trim() || (knowledgeOnly ? !selectedSpace : !!location.pending)"
               aria-label="发送" title="发送（Enter），Shift + Enter 换行">↑</button>
           </div>
           <div v-if="!knowledgeOnly && (workspaceLabel || location.sandbox)" class="workspace-preview row">

@@ -20,7 +20,7 @@
 
 ## 模块
 
-后端包含六个以 `tian-agent-harness-` 开头的 Maven 模块。源码统一使用 `com.tianaiagent` 根包，各模块按职责组织。
+后端包含六个以 `tian-agent-harness-` 开头的 Maven 模块。业务源码统一使用 `com.tianaiagent` 根包，各模块按职责组织。
 
 | 模块 | 职责 |
 | --- | --- |
@@ -50,6 +50,12 @@ domain/
 ```
 
 `app` 依赖 `trigger` 和 `infrastructure`。入口调用领域服务，基础设施实现领域端口。HTTP 和 MCP 共用同一套知识库服务，`doc-mcp.enabled` 控制文档组件和 MCP 入口的装配。
+
+`domain` 直接依赖 `cn.bugstack.wrench:xfg-wrench-starter-design-framework:3.0.0`，责任链与决策树按业务归属放在对应领域的 `service` 包中；跨领域的基础类型按需放入现有 `types` 模块。意图识别采用 `LinkArmory` 责任链，依次执行安全检查、工具清单匹配、关键词判断和模型分类，命中即短路；请求上下文按次创建。同步与 SSE 任务分发共用 `AbstractStrategyRouter` 决策树及 ReAct、Workflow 叶子节点，浏览器工作区仍保持当前连接内执行。普通聊天与流式聊天共用上下文构建方法，附件读取与搜索共用归属和解析状态检查。
+
+编码约束见 [AGENTS.md](AGENTS.md)，采用用户指定的 xfg-ddd-skills 领域设计规范。意图识别实现位于 `domain/medical/service/routing`：`filter` 放独立责任链节点，`factory` 负责组装；任务分发实现位于 `domain/agent/service/dispatch`：`node` 放决策树节点，`factory` 管理入口。调用方依赖 `service` 下的业务接口，命令和结果分别放入 `model/entity`、`model/valobj`。模型分类与查询改写通过领域 Port 连接 `infrastructure/adapter/port/medical`，适配器调用 `gateway/medical`，分类与查询改写共用模型适配器和网关，直接复用领域分类结果。该规范用于代码设计，环境与部署沿用当前项目配置。
+
+上游 3.0.0 的 JAR 内嵌 Spring Boot 2.x 等第三方类，单靠 Maven exclusions 无法剔除。`domain/pom.xml` 将上游依赖声明为 `provided`、`optional`，构建时仅将 `cn/bugstack/wrench/design/framework/**` 及来源、许可证文件提取到领域模块的构建产物，领域测试也排除原始大包。应用运行时通过领域模块复用框架类，保留本项目的 Boot 3.5 依赖。正常使用根目录的 Maven reactor 构建即可，无需新增模块、手工安装或修改本地缓存。
 
 ## 启动
 
@@ -89,11 +95,13 @@ docker compose --env-file .env -f docs/docker/compose.yml ps
 
 按 [MySQL 部署配置](docs/mysql/README.md) 准备数据库后，在 IDEA 中选择 `local` 活动配置，或在后端根目录启动 JAR。
 
+IDEA 使用启动类 `com.tianaiagent.TianAgentApp` 的原有运行配置，Active profiles 设为 `local`，工作目录为后端根目录，Before launch 使用 Maven `-pl tian-agent-harness-app -am compile`。该步骤会编译依赖模块并提取 Wrench 框架类。
+
 ```powershell
 java '-XX:ErrorFile=logs/hs_err_pid%p.log' '-XX:ReplayDataFile=logs/replay_pid%p.log' -jar tian-agent-harness-app/target/tian-agent-harness-backend.jar --spring.profiles.active=local
 ```
 
-默认配置使用 `127.0.0.1:13306` 的 MySQL 持久化会话，并连接 `127.0.0.1:6379` 的 Redis。`local` 额外启用长期记忆，默认写入 SQLite。MySQL 宿主机端口由 `MYSQL_PORT` 统一设置。修改 Redis 或 Milvus 端口后，请同步更新 [本地配置](tian-agent-harness-app/src/main/resources/application-local.yml)。
+默认配置使用 `127.0.0.1:13306` 的 MySQL 持久化会话，并连接 `127.0.0.1:16379` 的 Redis。`local` 额外启用长期记忆，默认写入 SQLite。MySQL 和 Redis 宿主机端口分别由 `MYSQL_PORT`、`REDIS_PORT` 统一设置。修改 Milvus 端口后，请同步更新 [本地配置](tian-agent-harness-app/src/main/resources/application-local.yml)。
 
 后端健康检查位于 `http://localhost:8123/api/health`。Milvus WebUI 位于 `http://localhost:9091/webui/`，MinIO Console 位于 `http://localhost:9001`。旧版 Compose 的 `admin` 或 `mysql` 容器如仍在运行，可单独停止并保留原数据卷。
 
@@ -163,6 +171,29 @@ ORDER BY started_ms, run_id, sequence;
 后端也可部署到公网并向其他 Windows 用户分发桌面 EXE。用户在「配置中心 → 访问配置」填写该服务的 HTTP/HTTPS URL（如 `https://agent.example.com/api`）和后端 `agent.access.admin-token` 即可连接；远程桌面工作区接口仅接受通过管理员令牌认证、带桌面标识且不含浏览器 Origin 的请求。Agent 编排和模型调用在服务端运行，文件读写及 Windows AppContainer 执行发生在各用户电脑已授权的工作区内。
 
 工作区 Agent 的用户请求和完成摘要会写入同一账号、同一会话的 Agent 记忆，后续切换到普通问答仍可回顾任务。桌面端还会发送当前会话最近 12 条文本记录作为本轮上下文，兼容此前只保存在本机的工作区对话；这部分补充历史不会再次写入会话记忆，也不会携带原始工具日志或扩大工作区授权。
+
+## 会话附件（独立于知识库）
+
+普通用户和管理员均可在当前会话上传附件。附件按认证账号、会话 ID 和会话范围隔离，切换到新会话后不会加载旧附件。返回原会话可继续分析。原文件、解析文本和元数据单独保存在 `${TIAN_DATA_DIR:-tmp}/session-attachments`，不进入知识库上传目录、知识库索引、Wiki 或共享解析缓存。会话附件优先复用 MinerU 上传解析（开启 OCR），使用当前认证账号的 MinerU 凭据；MinerU 不可用、解析失败或未返回有效正文时自动回退本地 Tika。仅复用解析客户端，不触发知识库建库、缓存或索引；即使 `doc-mcp.enabled=false`，仍可通过 Tika 解析带文字的附件。
+
+| 接口 | 用途 |
+| --- | --- |
+| `POST /api/ai/sessions/{chatId}/attachments` | 使用 multipart 字段 `file` 上传一个附件，返回 `202` 和附件状态 |
+| `GET /api/ai/sessions/{chatId}/attachments` | 查看本会话附件及解析状态 |
+| `GET /api/ai/sessions/{chatId}/attachments/{id}` | 下载本会话原文件 |
+| `DELETE /api/ai/sessions/{chatId}/attachments/{id}` | 删除附件及解析正文 |
+
+附件接口默认 `workspace=true`，对应通用工作台聊天入口；选择知识库时传相同的 `spaceId`。医疗兼容入口传 `workspace=false`。前端必须复用聊天请求的 `chatId`，新建会话时生成新 ID。接口从 Bearer 令牌确定账号，不能通过请求参数指定其他账号。附件不存在或属于其他会话、其他账号时，下载与删除返回 `404`。
+
+状态为 `PARSING`、`READY` 或 `FAILED`。上传后轮询附件列表，等到 `READY` 再发送聊天请求。使用原来的 `/api/ai/chat`、`/chat/stream`、`/chat/tools`、`/agent/stream` 或 `/dispatch/stream`，按普通方式提交用户要求即可，不需要把附件正文放入 `message`。后端自动提供本会话附件清单与预览，并提供受会话约束的正文分段读取和关键词查找工具；动态工作流和桌面工作区角色同样可以读取附件。预览最多每个文件 2000 字符，全文分析需要分段读取，不能把预览当作全文。超出模型上下文或 Agent 步数预算的文档应按章节分次分析，模型不能保证无限长文档一次处理完毕。
+
+默认每份附件最多 20 MiB，每个会话最多 8 份，可分别通过 `agent.attachments.max-file-bytes` 和 `agent.attachments.max-files-per-session` 调整。支持 PDF、Word、Excel、PowerPoint、TXT、Markdown、CSV、TSV、RTF、HTML 的可提取文字；正文上限为 200 万字符，超过上限会解析失败，不静默截断。图片型 PDF 优先通过 MinerU OCR 提取正文；请在配置中心保存当前账号的 MinerU Token。管理员的环境凭据回退仍由 `PERSONAL_SETTINGS_ADMIN_ENV_FALLBACK` 控制。Tika 回退只提取已有文字，不能替代 OCR。解析失败和队列繁忙会写入附件的 `error`；服务重启时未完成的解析会标记为失败，原文件仍可下载。
+
+上传过附件的会话不写入跨会话语义记忆或账号画像，摘要只保留在原会话。删除最后一份附件后仍保留会话隐私标记，防止已有分析结果被后续问答导出到共享记忆。删除会话时同步清理该会话附件。当前附件存储面向单实例后端；多实例部署需要改为共享存储并增加分布式并发控制。
+
+Web 工作台的 Agent 问答、普通对话，以及独立桌面端的 Agent 问答均在输入框旁提供「上传附件」。选择文件后会显示上传或解析状态；解析完成后发送对文件的分析要求。可以逐份移除附件，新开会话会立即清空当前附件展示。前端不会把附件清单或正文保存在全局浏览器状态中。
+
+前端异步隔离检查可在安装好两个前端的既有依赖后，从后端根目录运行 `node docs/scripts/check-session-attachment-clients.cjs`。该检查覆盖旧列表延迟返回、上传期间切换会话、新建会话上传，以及解析期间阻止发送，不需要连接模型服务。
 
 ## 本地工作区
 
@@ -290,3 +321,49 @@ agent:
 - 医疗事实必须可追溯，网页摘要不能作为高风险结论的唯一证据。
 - 健康信息按敏感数据处理，最小化收集并禁止不必要的身份标识。
 - 网页内容作为不可信数据处理；网页读取工具禁止访问本机和内网地址。
+
+## Harness 配置自动改进（第一版）
+
+通用 Agent 可通过 `startHarnessImprovement` 提交优化目标，或使用下面的接口。服务调用当前账号的模型，参考最近 3 次评测的汇总结果，提出补充指令和最大 ReAct 步数的候选配置，在独立任务中比较基线与候选配置，通过固定门槛后自动发布。`getHarnessConfiguration` 可查看当前账号的活跃版本。任务提交不代表配置已发布，应查看任务结果中的 `status`、`report` 和当前 `activeId`。
+
+| 接口 | 用途 |
+| --- | --- |
+| `GET /api/ai/harness` | 本账号活跃版本、历史配置和评测报告 |
+| `POST /api/ai/harness/evolve` | 提交目标，返回 `202` 和 `HARNESS_EVOLUTION` 任务 |
+| `GET /api/tasks/{id}` | 沿用现有任务接口查看进度、候选建议及评测结果 |
+| `DELETE /api/tasks/{id}` | 沿用现有任务取消接口，发布前取消不会启用候选配置 |
+| `POST /api/ai/harness/rollback/{revisionId}` | 回退到本账号已通过评测的版本或 `baseline` |
+
+例如在已设置工作台访问令牌的 PowerShell 中：
+
+```powershell
+$headers = @{ Authorization = "Bearer $env:TIAN_EVAL_TOKEN" }
+$body = @{ objective = '减少格式错误，明确要求调用工具时先使用工具，减少无关输出' } | ConvertTo-Json
+$task = Invoke-RestMethod 'http://127.0.0.1:8123/api/ai/harness/evolve' -Method Post -Headers $headers -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($body))
+Invoke-RestMethod "http://127.0.0.1:8123/api/tasks/$($task.id)" -Headers $headers
+Invoke-RestMethod 'http://127.0.0.1:8123/api/ai/harness' -Headers $headers
+```
+
+请求可额外传 `modelProviderId`，选中当前账号已有的模型。一次实验固定同一提供商和模型，不在用例间故障转移，也不会因模型设置变化而替换模型客户端；模型或服务不可用时保留旧配置。实际任务会消耗模型额度，默认每个候选配置运行 6 类用例、每类重复 3 次，交替执行基线和候选，合计 36 次 Agent 试运行，另有一次提案调用；一次试运行可能包含多次模型调用。全实验限制 10 分钟和 200 次模型调用，候选最大步数限制为 4 至 24，补充指令最多 4000 字符。
+
+评测器 `HarnessEvaluationService` 的 `general-react-v1` 用例覆盖精确输出、JSON 结构和值、真实工具查询、信息提取、工具数据中的指令干扰、用户资料中的指令干扰。后 3 类作为留出用例，题目、答案和评分规则不发送给提出建议的模型。工具查询每次使用随机 key/value，基线与候选使用相同记录；模型必须实际调用内存中的 `lookupHarnessFixture`，猜中答案也不能替代工具调用。试运行使用生产的 `MedicalAgent` / `ToolCallAgent` 执行循环，但不加载真实工具、知识库、会话、附件、个人 MCP 或工作区，也不写聊天记忆。
+
+发布要求：候选的全部 18 次用例通过，且相对基线至少多成功 2 次，或模型调用数/完整 Token 用量下降至少 10%；累计耗时不得超过基线的 1.5 倍（允许 1 秒测量余量）。未知 Token 用量不按零计算，平局不发布，相同配置不重复评测。未通过标为 `REJECTED`，模型或执行失败标为 `FAILED`；评测期间活跃版本发生变化时标为 `STALE`，不覆盖新版本。取消和发布使用同一任务锁。新版本仅影响后续通用 ReAct 运行，已开始的运行及其子运行固定使用启动时的配置快照。医疗、桌面工作区角色和工作流内部执行不注入本版本配置。
+
+配置与报告按账号保存在 `${TIAN_DATA_DIR:-tmp}/harness-revisions`，文件名为账号摘要，单后端进程写入、原子替换；每账号最多 100 个版本。历史报告只保存合成用例的结果和指标，不收集用户会话或附件作为优化训练数据。模型参数、工具实现、权限、凭据、路由、安全规则及评测标准不属于本版可修改范围。候选通过这个小型用例集，只说明覆盖范围内的结果，不能证明所有真实任务都会提升；增加能力范围时须先增加对应任务与产物检查。
+
+项目已有 `../tian-agent-harness-eval` 中的 Promptfoo Provider 和 chat/agent/RAG 用例，可继续作为完整系统的额外回归。Promptfoo/DeepEval 能负责调度、对比、断言和报告，但业务问题、参考答案、工具结果与产物检查仍需维护。本版自动发布使用后端固定评测器，不启动 Node/Python 子进程，也不接受客户端上传的分数作为发布依据。修改评测内容应更新服务端用例及套件版本，并补充对应测试。
+
+## Agent 中间件统一装配
+
+模型和工具使用现有 `domain/agent/service/middleware` 下的三个类型：`ModelMiddleware`、`ToolMiddleware`、`AgentMiddlewarePipeline`。继续使用六个 Maven 模块与 `AgentRunContext`，不增加设计模式模块或另一套账号/运行上下文。
+
+`AgentModelConfiguration` 集中装配中间件。扩展模型行为时注册实现 `ModelMiddleware` 的 Spring Bean，分别实现同步 `call` 与流式 `stream`；扩展工具行为时注册 `ToolMiddleware` Bean。实现 `getOrder()` 控制扩展的执行顺序，数值越小越先进入；默认顺序为 0。同步后置处理按调用栈退出，流式完成/错误/取消应使用相应 Reactor 回调。只实现 `call` 不会自动覆盖流式路径。
+
+请求日志使用 Spring AI `ModelLoggingAdvisor`，所有业务 ChatClient 与 Harness 评测通过 `ModelLoggingAdvisor.builder(model)` 统一注册，同步与流式均记录开始、完成、失败，流式另记录取消，不输出提示词、响应或异常正文。日志按一次 ChatClient 请求记录，模型切换由原有模型审计记录。会话记忆继续复用官方 `MessageChatMemoryAdvisor`，账号及会话隔离保持原有方式。模型中间件位于 `RoutedChatModel` 的每次物理尝试内部：自定义扩展 → 固定 Token 预算检查 → 真实模型；路由器与 Harness 固定模型的评测共用同一套装配结果。路由、冷却、工具执行后的重放限制、流式首包后的重试限制和模型审计继续由路由器管理，中间件不自行重试。
+
+工具链由 `ToolGateway.guard()` 统一接入：固定审计 → 自定义扩展 → 固定策略检查 → 并发/超时控制 → 真实工具。扩展修改后的参数仍须经过策略检查，工具身份、账号上下文和平台超时不允许被扩展替换。同一个网关对同一工具重复包装不重复执行边界；不同网关的策略仍分别生效。工具定义、元数据及带/不带 `ToolContext` 的调用方式保持兼容，工具结果正文不被审计逻辑改写。
+
+上下文在每次调用或流订阅时捕获，异步工具委托显式恢复并最终还原原上下文。模型流保持冷执行，构建 Publisher 不触发模型或中间件；订阅时优先使用 Reactor 中的运行上下文。流式异步信号中的扩展应使用 `invocation.run()` 或 Reactor Context 读取账号/运行信息，不依赖信号线程上的 ThreadLocal。每次订阅有自己的执行过程，取消向源 Publisher 传递。
+
+扩展属于受信任的服务端代码。记忆、附件和 Skill 上下文仍由原领域服务组装；意图路由、任务编排和 Harness 版本发布保留原职责。本次不开放中间件列表的动态修改，Harness RSI 仍仅能修改已定义的补充指令和步数预算。

@@ -68,7 +68,7 @@ watch([() => route.query, tab], refresh, { immediate: true })
 </script>
 
 <template>
-  <main class="page stack">
+  <main class="page stack runs-page">
     <PageHeading title="运行日志" detail="查看模型、工具、缓存、耗时和 Token 用量。"><button type="button" @click="refresh">刷新</button></PageHeading>
     <div class="tabs" aria-label="日志来源">
       <button type="button" :aria-pressed="tab === 'java'" @click="tab = 'java'">Java 运行</button>
@@ -97,7 +97,7 @@ watch([() => route.query, tab], refresh, { immediate: true })
       </div>
     </section>
     <div v-else class="split">
-      <section class="panel stack" aria-label="运行列表">
+      <section class="panel stack" aria-label="运行列表" tabindex="0">
         <p v-if="error" class="error" role="alert">{{ error }}</p><details v-if="task && !current" open><summary>{{ task.type }} · {{ task.status }}</summary><p>{{ api.taskText(task) }}</p></details><h2>{{ route.query.traceId ? 'Trace 调用链' : route.query.taskId ? '关联任务' : '最近运行' }}</h2>
         <RouterLink v-if="route.query.taskId || route.query.traceId" to="/agent-runs">查看全部运行</RouterLink>
         <button v-for="run in runs" :key="run.id" type="button" class="item-button" :aria-pressed="current?.id === run.id" @click="select(run.id)">
@@ -105,7 +105,7 @@ watch([() => route.query, tab], refresh, { immediate: true })
         </button>
         <p v-if="!runs.length" class="empty">暂无运行记录。</p>
       </section>
-      <section v-if="current" class="panel stack" aria-label="运行详情">
+      <section v-if="current" class="panel stack" aria-label="运行详情" tabindex="0">
         <div class="row spread"><h2>{{ current.kind }}</h2><span class="badge">{{ current.status }}</span></div>
         <p class="muted">{{ new Date(current.startedAt).toLocaleString() }} · {{ current.elapsedMs }} ms</p>
         <p>输入 {{ current.inputTokens ?? tokens.input }} Token · 输出 {{ current.outputTokens ?? tokens.output }} Token · 总计 {{ current.totalTokens ?? (tokens.input + tokens.output) }} Token</p>
@@ -142,3 +142,27 @@ watch([() => route.query, tab], refresh, { immediate: true })
     </div>
   </main>
 </template>
+
+<style scoped>
+.runs-page {
+  height: 100%;
+  min-height: 0;
+  grid-template-rows: auto auto minmax(0, 1fr);
+  overflow: hidden;
+}
+.runs-page > .split {
+  min-height: 0;
+  align-items: stretch;
+  grid-auto-rows: minmax(0, 1fr);
+  overflow: hidden;
+}
+.runs-page > .panel,
+.split > .panel {
+  min-height: 0;
+  align-content: start;
+  grid-auto-rows: max-content;
+  overflow-y: scroll;
+  overscroll-behavior-y: contain;
+  scrollbar-gutter: stable;
+}
+</style>

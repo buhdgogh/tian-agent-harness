@@ -1,5 +1,9 @@
 package com.tianaiagent.config;
 
+import org.springframework.beans.factory.ObjectProvider;
+import com.tianaiagent.domain.agent.service.IHarnessEvolutionService;
+import com.tianaiagent.domain.agent.service.harness.HarnessEvolutionService;
+
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tianaiagent.infrastructure.gateway.medical.MedicalEvidenceClient;
 import com.tianaiagent.domain.knowledge.service.IndexService;
@@ -78,7 +82,8 @@ public class ToolRegistration {
     }
 
     @Bean
-    public AgentTools agentTools(Optional<McpServerSettingsService> mcpSettings, LocalWorkspaceReads workspace) {
+    public AgentTools agentTools(Optional<McpServerSettingsService> mcpSettings, LocalWorkspaceReads workspace,
+            ObjectProvider<IHarnessEvolutionService> harness) {
         ToolCallback[] base = allTools();
         return (spaceId, medical) -> {
             var run = AgentRunContext.current();
@@ -90,6 +95,10 @@ public class ToolRegistration {
             }
             Stream<ToolCallback> tools = Arrays.stream(base)
                     .filter(tool -> medical || !MEDICAL_TOOLS.contains(tool.getToolDefinition().name()));
+            if (!medical) {
+                tools = Stream.concat(tools, Arrays.stream(toolGateway.guard(ToolCallbacks.from(
+                        new HarnessEvolutionService.Tools(harness::getObject)))));
+            }
             if (spaceId != null) {
                 knowledgeBaseService.space(spaceId);
                 var knowledge = new MedicalKnowledgeTool(knowledgeBaseService, knowledgeIndex.orElseThrow(), objectMapper, spaceId);

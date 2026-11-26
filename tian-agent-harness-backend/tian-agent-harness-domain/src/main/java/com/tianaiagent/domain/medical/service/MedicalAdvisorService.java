@@ -1,17 +1,20 @@
 package com.tianaiagent.domain.medical.service;
 
+import com.tianaiagent.domain.agent.service.advisor.ModelLoggingAdvisor;
+
 import com.tianaiagent.domain.medical.model.valobj.MedicalEvidenceReport;
 import com.tianaiagent.domain.knowledge.service.KnowledgeBaseService;
 import com.tianaiagent.domain.medical.service.MedicalSafetyService;
 
 import com.tianaiagent.domain.agent.service.AgentRunContext;
-import com.tianaiagent.domain.agent.service.MyLoggerAdvisor;
 import com.tianaiagent.domain.agent.service.ToolCallAgent;
 import com.tianaiagent.domain.agent.adapter.port.AgentTools;
 import com.tianaiagent.domain.conversation.adapter.port.ConversationMemoryRegistry;
 import com.tianaiagent.domain.conversation.model.valobj.ConversationSummary;
 import com.tianaiagent.domain.conversation.service.LayeredMemoryService;
-import com.tianaiagent.domain.medical.adapter.port.MedicalQueryRewriter;
+import com.tianaiagent.domain.conversation.service.SessionAttachmentService;
+import org.springframework.ai.tool.ToolCallback;
+import com.tianaiagent.domain.medical.adapter.port.IMedicalQueryRewritePort;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -68,16 +71,33 @@ public class MedicalAdvisorService {
     private final MedicalSafetyService safetyService;
     private final KnowledgeBaseService knowledgeBaseService;
     private final ObjectMapper objectMapper;
-    private final MedicalQueryRewriter queryRewriter;
+    private final IMedicalQueryRewritePort queryRewriter;
     private final LayeredMemoryService layeredMemory;
     private final ChatClient toolChatClient;
+    @Resource private SessionAttachmentService sessionAttachments;
+
+    private String attachmentContext(String chatId) {
+        return sessionAttachments == null ? "" : sessionAttachments.context(chatId);
+    }
+    private ToolCallback[] attachmentTools(String chatId) {
+        return sessionAttachments == null ? new ToolCallback[0] : sessionAttachments.tools(chatId);
+    }
+
+    /** Sync and SSE calls must use the same session memory, selected knowledge and attachment boundary. */
+    private ChatClient.ChatClientRequestSpec conversationPrompt(String message, String chatId, String spaceId, boolean medical) {
+        return chatClient.prompt().system((medical ? SYSTEM_PROMPT : GENERAL_PROMPT)
+                        + layeredMemory.context(ConversationMemoryRegistry.MEDICAL_ADVISOR, chatId, message)
+                        + knowledgeBaseService.contextForChat(spaceId, message, medical) + attachmentContext(chatId))
+                .user(message).toolCallbacks(attachmentTools(chatId))
+                .advisors(spec -> spec.param(ChatMemory.CONVERSATION_ID, chatId));
+    }
 
     public MedicalAdvisorService(ChatModel dashscopeChatModel,
                                  ConversationMemoryRegistry memoryService,
                                  MedicalSafetyService safetyService,
                                  KnowledgeBaseService knowledgeBaseService,
                                  ObjectMapper objectMapper,
-                                 MedicalQueryRewriter queryRewriter,
+                                 IMedicalQueryRewritePort queryRewriter,
                                  LayeredMemoryService layeredMemory) {
         this.memoryService = memoryService;
         this.safetyService = safetyService;
@@ -87,15 +107,15 @@ public class MedicalAdvisorService {
         this.layeredMemory = layeredMemory;
         this.chatMemory = memoryService.chatMemory(ConversationMemoryRegistry.MEDICAL_ADVISOR);
         this.ragChatMemory = memoryService.chatMemory(ConversationMemoryRegistry.MEDICAL_RAG);
-        this.chatClient = ChatClient.builder(dashscopeChatModel)
+        this.chatClient = ModelLoggingAdvisor.builder(dashscopeChatModel)
                 .defaultSystem(SYSTEM_PROMPT)
-                .defaultAdvisors(MessageChatMemoryAdvisor.builder(chatMemory).build(), new MyLoggerAdvisor())
+                .defaultAdvisors(MessageChatMemoryAdvisor.builder(chatMemory).build())
                 .build();
-        this.ragChatClient = ChatClient.builder(dashscopeChatModel)
-                .defaultAdvisors(MessageChatMemoryAdvisor.builder(ragChatMemory).build(), new MyLoggerAdvisor())
+        this.ragChatClient = ModelLoggingAdvisor.builder(dashscopeChatModel)
+                .defaultAdvisors(MessageChatMemoryAdvisor.builder(ragChatMemory).build())
                 .build();
-        this.toolChatClient = ChatClient.builder(dashscopeChatModel)
-                .defaultAdvisors(new MyLoggerAdvisor()).build();
+        this.toolChatClient = ModelLoggingAdvisor.builder(dashscopeChatModel)
+                .build();
     }
 
     public List<ConversationSummary> listConversations() {
@@ -122,11 +142,7 @@ public class MedicalAdvisorService {
             var risk = safetyService.assess(message);
             if (risk.emergency()) return risk.message();
         }
-        String result = chatClient.prompt().system((medical ? SYSTEM_PROMPT : GENERAL_PROMPT) + layeredMemory.context(
-                        ConversationMemoryRegistry.MEDICAL_ADVISOR, chatId, message)
-                        + knowledgeBaseService.contextForChat(spaceId, message, medical)).user(message)
-                .advisors(spec -> spec.param(ChatMemory.CONVERSATION_ID, chatId))
-                .call().content();
+        String result = conversationPrompt(message, chatId, spaceId, medical).call().content();
         layeredMemory.scheduleCompaction(ConversationMemoryRegistry.MEDICAL_ADVISOR, chatId, chatMemory);
         return result;
     }
@@ -140,11 +156,7 @@ public class MedicalAdvisorService {
             var risk = safetyService.assess(message);
             if (risk.emergency()) return Flux.just(risk.message());
         }
-        return chatClient.prompt().system((medical ? SYSTEM_PROMPT : GENERAL_PROMPT) + layeredMemory.context(
-                        ConversationMemoryRegistry.MEDICAL_ADVISOR, chatId, message)
-                        + knowledgeBaseService.contextForChat(spaceId, message, medical)).user(message)
-                .advisors(spec -> spec.param(ChatMemory.CONVERSATION_ID, chatId))
-                .stream().content()
+        return conversationPrompt(message, chatId, spaceId, medical).stream().content()
                 .doOnComplete(AgentRunContext.wrap(() -> layeredMemory.scheduleCompaction(
                         ConversationMemoryRegistry.MEDICAL_ADVISOR, chatId, chatMemory)));
     }
@@ -160,7 +172,8 @@ public class MedicalAdvisorService {
 
                         生成结构化医疗证据报告。不得输出确定诊断或处方。每个事实结论必须在 evidence 中描述来源；
                         没有可靠证据的内容放入 uncertainties。药物、特殊人群或高风险结论必须将 requiresProfessionalReview 设为 true。
-                        """ + knowledgeBaseService.contextForChat(spaceId, message, true))
+                        """ + knowledgeBaseService.contextForChat(spaceId, message, true) + attachmentContext(chatId))
+                .toolCallbacks(attachmentTools(chatId))
                 .user(message)
                 .advisors(spec -> spec.param(ChatMemory.CONVERSATION_ID, chatId))
                 .call().entity(MedicalEvidenceReport.class);
@@ -186,6 +199,17 @@ public class MedicalAdvisorService {
         }
 
         String longTermContext = layeredMemory.context(ConversationMemoryRegistry.MEDICAL_RAG, chatId, message);
+        String attachments = attachmentContext(chatId);
+        if (!attachments.isBlank()) {
+            String answer = ragChatClient.prompt().system((medical ? SYSTEM_PROMPT : GENERAL_PROMPT)
+                            + longTermContext + knowledgeBaseService.contextForChat(spaceId, message, medical) + attachments)
+                    .user(message).toolCallbacks(attachmentTools(chatId))
+                    .advisors(spec -> spec.param(ChatMemory.CONVERSATION_ID, chatId)).call().content();
+            layeredMemory.scheduleCompaction(ConversationMemoryRegistry.MEDICAL_RAG, chatId, ragChatMemory);
+            var result = objectMapper.createObjectNode().put("question", message).put("answer", answer);
+            result.putArray("sources");
+            return result;
+        }
         if (spaceId == null) {
             String answer = ragChatClient.prompt().system((medical ? SYSTEM_PROMPT : GENERAL_PROMPT) + longTermContext).user(message)
                     .advisors(spec -> spec.param(ChatMemory.CONVERSATION_ID, chatId)).call().content();
@@ -258,10 +282,12 @@ public class MedicalAdvisorService {
     public String doChatWithTools(String message, String chatId, String spaceId, boolean medical) {
         MedicalSafetyService.RiskAssessment risk = safetyService.assess(message);
         if (medical && risk.emergency()) return risk.message();
-        var agent = new ToolCallAgent(agentTools.forSpace(spaceId, medical), parallelToolCallExecutor, Set.of());
+        var tools = agentTools.forSpace(spaceId, medical);
+        if (sessionAttachments != null) tools = sessionAttachments.withTools(chatId, tools);
+        var agent = new ToolCallAgent(tools, parallelToolCallExecutor, Set.of());
         agent.setName("toolChat");
         agent.setChatClient(toolChatClient);
-        agent.setSystemPrompt(medical ? SYSTEM_PROMPT : GENERAL_PROMPT);
+        agent.setSystemPrompt((medical ? SYSTEM_PROMPT : GENERAL_PROMPT) + attachmentContext(chatId));
         agent.setChatId(chatId);
         agent.setChatMemory(chatMemory);
         agent.setHistoryWriter(messages -> chatMemory.add(chatId, messages.stream()

@@ -7,7 +7,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tianaiagent.infrastructure.adapter.repository.conversation.EnterpriseMemoryService;
 import com.tianaiagent.infrastructure.adapter.repository.conversation.FileBasedChatMemory;
 import com.tianaiagent.domain.conversation.service.LayeredMemoryService;
-import com.tianaiagent.domain.medical.adapter.port.MedicalQueryRewriter;
+import com.tianaiagent.domain.medical.adapter.port.IMedicalQueryRewritePort;
 import org.junit.jupiter.api.Test;
 import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.chat.model.ChatResponse;
@@ -42,7 +42,7 @@ class MedicalAdvisorRagMemoryTest {
                 new ChatResponse(List.of(new Generation(new AssistantMessage("直接回答")))));
         KnowledgeBaseService knowledge = mock(KnowledgeBaseService.class);
         var service = new MedicalAdvisorService(model, memoryService, new MedicalSafetyService(), knowledge,
-                new ObjectMapper(), mock(MedicalQueryRewriter.class), mock(LayeredMemoryService.class));
+                new ObjectMapper(), mock(IMedicalQueryRewritePort.class), mock(LayeredMemoryService.class));
 
         var result = service.doChatWithRag("解释健康教育的目的", "no_space", null);
 
@@ -62,7 +62,7 @@ class MedicalAdvisorRagMemoryTest {
         when(memoryService.chatMemory(EnterpriseMemoryService.MEDICAL_RAG)).thenReturn(ragMemory);
 
         KnowledgeBaseService knowledgeBase = mock(KnowledgeBaseService.class);
-        MedicalQueryRewriter queryRewriter = mock(MedicalQueryRewriter.class);
+        IMedicalQueryRewritePort queryRewriter = mock(IMedicalQueryRewritePort.class);
         ObjectMapper objectMapper = new ObjectMapper();
         LayeredMemoryService layeredMemory = mock(LayeredMemoryService.class);
         when(layeredMemory.context(org.mockito.ArgumentMatchers.anyString(),

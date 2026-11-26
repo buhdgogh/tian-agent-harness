@@ -1,5 +1,14 @@
 package com.tianaiagent.domain.medical.service;
 
+import com.tianaiagent.domain.agent.service.advisor.ModelLoggingAdvisor;
+
+import com.tianaiagent.domain.agent.model.entity.AgentRun;
+import java.time.Instant;
+
+import com.tianaiagent.domain.medical.model.valobj.IntentRoutingPolicyVO;
+
+import com.tianaiagent.domain.medical.model.valobj.IntentRoutingDecisionVO;
+
 import com.tianaiagent.domain.medical.service.MedicalSafetyService;
 
 import com.tianaiagent.domain.medical.service.MedicalAgent;
@@ -8,10 +17,10 @@ import com.tianaiagent.domain.agent.adapter.port.AgentAnswerOutput;
 import com.tianaiagent.domain.agent.adapter.port.AgentTools;
 import com.tianaiagent.domain.agent.service.AgentRunContext;
 import com.tianaiagent.domain.agent.service.LocalWorkspaceReads;
-import com.tianaiagent.domain.agent.service.MyLoggerAdvisor;
 import com.tianaiagent.domain.conversation.adapter.port.ConversationMemoryRegistry;
 import com.tianaiagent.domain.conversation.model.valobj.ConversationSummary;
 import com.tianaiagent.domain.conversation.service.LayeredMemoryService;
+import com.tianaiagent.domain.conversation.service.SessionAttachmentService;
 import jakarta.annotation.Resource;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.memory.ChatMemory;
@@ -33,14 +42,19 @@ import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 @Service
-public class MedicalAgentService {
+public class MedicalAgentService implements IMedicalAgentService {
     @Resource private AgentTools agentTools;
     @Resource private ChatModel dashscopeChatModel;
+    @Resource private SessionAttachmentService sessionAttachments;
+
+    public String attachmentContext(String chatId) {
+        return sessionAttachments == null ? "" : sessionAttachments.context(chatId);
+    }
 
     private final ChatMemory chatMemory;
     private final ConversationMemoryRegistry memoryService;
     private final MedicalSafetyService safetyService;
-    private final MedicalIntentRouter intentRouter;
+    private final IMedicalIntentRoutingService intentRouter;
     private final LayeredMemoryService layeredMemory;
     private final AsyncTaskExecutor parallelToolCallExecutor;
     private final Set<String> parallelSafeTools;
@@ -48,7 +62,7 @@ public class MedicalAgentService {
     public MedicalAgentService(
             ConversationMemoryRegistry memoryService,
             MedicalSafetyService safetyService,
-            MedicalIntentRouter intentRouter,
+            IMedicalIntentRoutingService intentRouter,
             LayeredMemoryService layeredMemory,
             @Qualifier("parallelToolCallExecutor") AsyncTaskExecutor parallelToolCallExecutor,
             @Value("${agent.tool-gateway.parallel-safe-tools:}") List<String> parallelSafeTools) {
@@ -83,7 +97,7 @@ public class MedicalAgentService {
             }
             return;
         }
-        MedicalIntentRouter.RoutingDecision route = AgentRunContext.stage("意图识别",
+        IntentRoutingDecisionVO route = AgentRunContext.stage("意图识别",
                 () -> intentRouter.route(message, chatMemory.get(chatId), medical));
         String inventory = toolInventoryAnswer(message, chatId, route, spaceId, medical);
         if (inventory != null) {
@@ -98,15 +112,15 @@ public class MedicalAgentService {
         createAgent(chatId, route, spaceId, medical, skillInstructions).runStream(message, output);
     }
 
-    public String doChat(String message, String chatId, MedicalIntentRouter.RoutingDecision route, String spaceId) {
+    public String doChat(String message, String chatId, IntentRoutingDecisionVO route, String spaceId) {
         return doChat(message, chatId, route, spaceId, true);
     }
 
-    public String doChat(String message, String chatId, MedicalIntentRouter.RoutingDecision route, String spaceId, boolean medical) {
+    public String doChat(String message, String chatId, IntentRoutingDecisionVO route, String spaceId, boolean medical) {
         return doChat(message, chatId, route, spaceId, medical, "");
     }
 
-    public String doChat(String message, String chatId, MedicalIntentRouter.RoutingDecision route, String spaceId,
+    public String doChat(String message, String chatId, IntentRoutingDecisionVO route, String spaceId,
                          boolean medical, String skillInstructions) {
         var risk = medical ? safetyService.assess(message) : null;
         if (risk != null && risk.emergency()) {
@@ -117,17 +131,17 @@ public class MedicalAgentService {
         return inventory != null ? inventory : createAgent(chatId, route, spaceId, medical, skillInstructions).run(message);
     }
 
-    public void streamAnswer(String message, String chatId, MedicalIntentRouter.RoutingDecision route,
+    public void streamAnswer(String message, String chatId, IntentRoutingDecisionVO route,
                              String spaceId, boolean medical, AgentAnswerOutput output) {
         streamAnswer(message, chatId, route, spaceId, medical, output, "");
     }
 
-    public void streamAnswer(String message, String chatId, MedicalIntentRouter.RoutingDecision route,
+    public void streamAnswer(String message, String chatId, IntentRoutingDecisionVO route,
                              String spaceId, boolean medical, AgentAnswerOutput output, String skillInstructions) {
         streamAnswer(message, chatId, route, spaceId, medical, output, skillInstructions, List.of());
     }
 
-    public void streamAnswer(String message, String chatId, MedicalIntentRouter.RoutingDecision route,
+    public void streamAnswer(String message, String chatId, IntentRoutingDecisionVO route,
                              String spaceId, boolean medical, AgentAnswerOutput output, String skillInstructions,
                              List<Message> supplementalHistory) {
         var risk = medical ? safetyService.assess(message) : null;
@@ -146,11 +160,11 @@ public class MedicalAgentService {
         agent.runWithDeltas(message, output);
     }
 
-    private String toolInventoryAnswer(String message, String chatId, MedicalIntentRouter.RoutingDecision route,
+    private String toolInventoryAnswer(String message, String chatId, IntentRoutingDecisionVO route,
                                        String spaceId, boolean medical) {
         if (route == null) return null;
-        boolean mcpOnly = route.intentTypes().contains(MedicalIntentRouter.MCP_TOOL_INVENTORY);
-        if (!mcpOnly && !route.intentTypes().contains(MedicalIntentRouter.TOOL_INVENTORY)) return null;
+        boolean mcpOnly = route.intentTypes().contains(IntentRoutingPolicyVO.MCP_TOOL_INVENTORY);
+        if (!mcpOnly && !route.intentTypes().contains(IntentRoutingPolicyVO.TOOL_INVENTORY)) return null;
 
         String answer = AgentRunContext.stage("读取工具清单", () -> {
             var tools = agentTools.registeredForSpace(spaceId, medical);
@@ -192,17 +206,38 @@ public class MedicalAgentService {
                 : createAgent(null, null, spaceId, medical, skillInstructions).run(message);
     }
 
+    /** Workflow steps share attachment access, but never write their intermediate messages to chat history. */
+    public String executeTask(String message, String spaceId, boolean medical, String skillInstructions, String attachmentChatId) {
+        var risk = medical ? safetyService.assess(message) : null;
+        return risk != null && risk.emergency() ? risk.message()
+                : createAgent(null, null, spaceId, medical, skillInstructions, attachmentChatId).run(message);
+    }
+
     /** MedicalAgent实际上就是一个ReAct Agent */
-    private MedicalAgent createAgent(String chatId, MedicalIntentRouter.RoutingDecision route, String spaceId,
+    private MedicalAgent createAgent(String chatId, IntentRoutingDecisionVO route, String spaceId,
                                      boolean medical, String skillInstructions) {
-        ChatClient chatClient = ChatClient.builder(dashscopeChatModel).defaultAdvisors(new MyLoggerAdvisor()).build();
+        return createAgent(chatId, route, spaceId, medical, skillInstructions, chatId);
+    }
+
+    private MedicalAgent createAgent(String chatId, IntentRoutingDecisionVO route, String spaceId,
+                                     boolean medical, String skillInstructions, String attachmentChatId) {
+        ChatClient chatClient = ModelLoggingAdvisor.builder(dashscopeChatModel).build();
         var tools = agentTools.forSpace(spaceId, medical);
+        if (sessionAttachments != null) tools = sessionAttachments.withTools(attachmentChatId, tools);
         boolean localWorkspace = Arrays.stream(tools)
                 .anyMatch(tool -> LocalWorkspaceReads.LIST_TOOL.equals(tool.getToolDefinition().name()));
         MedicalAgent agent = new MedicalAgent(tools, chatClient, parallelToolCallExecutor, parallelSafeTools, medical);
+        var run = AgentRunContext.current();
+        if (!medical && !localWorkspace && chatId != null && run != null) {
+            agent.configureHarness(run.harnessRevision().config());
+            run.event(new AgentRun.Event("STAGE", "Harness " + run.harnessRevision().id(),
+                    null, null, "APPLIED", Instant.now(), 0, null, null, null, "general-react"));
+        }
         agent.setChatId(chatId);
         agent.setChatMemory(chatMemory);
         agent.setSkillInstructions(skillInstructions);
+        String attachmentInstructions = attachmentContext(attachmentChatId);
+        agent.setSystemPrompt(agent.getSystemPrompt() + attachmentInstructions);
         if (Arrays.stream(tools).anyMatch(tool -> "retrieveKnowledge".equals(tool.getToolDefinition().name()))) {
             agent.setSystemPrompt(agent.getSystemPrompt() + """
 
@@ -229,7 +264,7 @@ public class MedicalAgentService {
         }
         if (chatId != null) {
             var writer = messageWriter(chatId);
-            agent.setHistoryWriter(localWorkspace ? messages -> writer.accept(messages.stream()
+            agent.setHistoryWriter(localWorkspace || !attachmentInstructions.isBlank() ? messages -> writer.accept(messages.stream()
                     .filter(message -> message instanceof UserMessage
                             || message instanceof AssistantMessage assistant && !assistant.hasToolCalls())
                     .toList()) : writer);

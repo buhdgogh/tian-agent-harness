@@ -4,6 +4,8 @@ import com.tianaiagent.domain.agent.model.entity.AgentRun;
 import com.tianaiagent.domain.agent.model.valobj.ModelProvider;
 import com.tianaiagent.domain.agent.service.AgentRunAudit;
 import com.tianaiagent.domain.agent.service.AgentRunContext;
+import com.tianaiagent.domain.agent.service.middleware.AgentMiddlewarePipeline;
+import com.tianaiagent.domain.agent.service.middleware.ModelMiddleware;
 import com.tianaiagent.types.exception.ModelUnavailableException;
 import org.springframework.ai.chat.metadata.EmptyUsage;
 import org.springframework.ai.chat.metadata.Usage;
@@ -40,16 +42,20 @@ public final class RoutedChatModel implements ChatModel {
     private final Map<String, OwnerRoutes> ownerGroups = new ConcurrentHashMap<>();
     private final Duration timeout;
     private final Duration cooldown;
-    private final PromptBudgetGuard budgetGuard;
+    private final AgentMiddlewarePipeline middleware;
 
     public RoutedChatModel(List<Target> targets, Duration timeout, Duration cooldown) {
         this(targets, timeout, cooldown, PromptBudgetGuard.defaults());
     }
 
     public RoutedChatModel(List<Target> targets, Duration timeout, Duration cooldown, PromptBudgetGuard budgetGuard) {
+        this(targets, timeout, cooldown, new AgentMiddlewarePipeline(List.of(), List.of(), budgetGuard));
+    }
+
+    public RoutedChatModel(List<Target> targets, Duration timeout, Duration cooldown, AgentMiddlewarePipeline middleware) {
+        this.middleware = middleware;
         this.timeout = timeout;
         this.cooldown = cooldown;
-        this.budgetGuard = budgetGuard;
         this.defaults = groupTargets(targets);
     }
 
@@ -93,9 +99,10 @@ public final class RoutedChatModel implements ChatModel {
             }
             Attempt attempt = new Attempt(route, run);
             try {
-                Prompt checked = budgetGuard.prepare(route.target.provider(), route.target.modelName(), prompt,
+                var invocation = new ModelMiddleware.Invocation(prompt, route.target.provider(), route.target.modelName(),
                         route.target.model().getDefaultOptions(), run);
-                ChatResponse response = attempt.capture.within(() -> route.target.model().call(attempt.prompt(checked)));
+                ChatResponse response = middleware.callModel(invocation, request ->
+                        attempt.capture.within(() -> route.target.model().call(attempt.prompt(request.prompt()))));
                 if (response == null || response.getResults().isEmpty()) throw new EmptyResponse();
                 attempt.observe(response);
                 attempt.record("SUCCESS", null);
@@ -129,9 +136,10 @@ public final class RoutedChatModel implements ChatModel {
         Attempt attempt = new Attempt(route, run, true);
         AtomicBoolean emitted = new AtomicBoolean();
         return Flux.defer(() -> {
-                    Prompt checked = budgetGuard.prepare(route.target.provider(), route.target.modelName(), prompt,
+                    var invocation = new ModelMiddleware.Invocation(prompt, route.target.provider(), route.target.modelName(),
                             route.target.model().getDefaultOptions(), run);
-                    return attempt.capture.within(() -> route.target.model().stream(attempt.prompt(checked)));
+                    return middleware.streamModel(invocation, request ->
+                            attempt.capture.within(() -> route.target.model().stream(attempt.prompt(request.prompt()))));
                 })
                 .contextWrite(context -> context.put(ProviderUsageCapture.REACTOR_KEY, attempt.capture))
                 .timeout(timeout)
@@ -182,6 +190,21 @@ public final class RoutedChatModel implements ChatModel {
         }
         return result;
     }
+
+    /** One provider/model for the complete baseline/candidate experiment; no failover between trials. */
+    public PinnedModel pinForEvaluation() {
+        var run = AgentRunContext.current();
+        var routes = orderedRoutes(run);
+        var selected = routes.stream().filter(route -> !route.cooling())
+                .filter(route -> run == null || run.modelProviderId() == null || run.modelProviderId().equals(route.target.provider()))
+                .findFirst().orElseThrow(() -> new IllegalStateException("评测没有可用的固定模型，请检查模型设置"));
+        Target target = selected.target;
+        var pinned = new RoutedChatModel(List.of(target), timeout, cooldown, middleware);
+        if (run != null) pinned.prepareTargets(run.ownerId(), List.of(target), true, List.of(target)).run();
+        return new PinnedModel(pinned, target.provider() + "/" + target.modelName());
+    }
+
+    public record PinnedModel(ChatModel model, String identity) {}
 
     private static Failure failure(Throwable error) {
         for (Throwable cause = error; cause != null; cause = cause.getCause()) {

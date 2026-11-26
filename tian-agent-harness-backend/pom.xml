@@ -19,6 +19,7 @@
         <lombok.version>1.18.36</lombok.version>
         <mybatis-plus.version>3.5.18</mybatis-plus.version>
         <mcp-sdk.version>1.1.2</mcp-sdk.version>
+        <wrench-design-framework.version>3.0.0</wrench-design-framework.version>
     </properties>
 
     <modules>
@@ -32,6 +33,11 @@
 
     <dependencyManagement>
         <dependencies>
+            <dependency>
+                <groupId>cn.bugstack.wrench</groupId>
+                <artifactId>xfg-wrench-starter-design-framework</artifactId>
+                <version>${wrench-design-framework.version}</version>
+            </dependency>
             <dependency>
                 <groupId>io.modelcontextprotocol.sdk</groupId>
                 <artifactId>mcp-json-jackson2</artifactId>

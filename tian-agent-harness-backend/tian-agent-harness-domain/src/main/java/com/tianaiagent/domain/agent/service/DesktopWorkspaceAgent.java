@@ -1,5 +1,7 @@
 package com.tianaiagent.domain.agent.service;
 
+import com.tianaiagent.domain.agent.service.advisor.ModelLoggingAdvisor;
+
 import com.fasterxml.jackson.databind.JsonNode;
 import com.tianaiagent.domain.agent.model.entity.AgentRun;
 import org.springframework.ai.chat.client.ChatClient;
@@ -73,6 +75,7 @@ public class DesktopWorkspaceAgent {
     private final ChatClient model;
     private final AsyncTaskExecutor executor;
     private final com.tianaiagent.domain.agent.adapter.repository.AgentPresetStore presets;
+    @jakarta.annotation.Resource private com.tianaiagent.domain.conversation.service.SessionAttachmentService sessionAttachments;
 
     public DesktopWorkspaceAgent(LocalWorkspaceReads bridge, ToolGateway gateway, AgentRunAudit audits,
                                  @Qualifier("dashscopeChatModel") ChatModel model,
@@ -81,7 +84,7 @@ public class DesktopWorkspaceAgent {
         this.bridge = bridge;
         this.gateway = gateway;
         this.audits = audits;
-        this.model = ChatClient.builder(model).defaultAdvisors(new MyLoggerAdvisor()).build();
+        this.model = ModelLoggingAdvisor.builder(model).build();
         this.executor = executor;
         this.presets = presets;
     }
@@ -137,6 +140,11 @@ public class DesktopWorkspaceAgent {
 
     public void run(String request, WorkspacePlan plan, AgentRunAudit.Run root, String skillInstructions,
                     List<Message> history, BiConsumer<Integer, String> progress, Consumer<String> answer) {
+        run(request, plan, root, skillInstructions, history, progress, answer, null);
+    }
+
+    public void run(String request, WorkspacePlan plan, AgentRunAudit.Run root, String skillInstructions,
+                    List<Message> history, BiConsumer<Integer, String> progress, Consumer<String> answer, String attachmentChatId) {
         var handoff = new StringBuilder();
         String inspection = "";
         int step = 0;
@@ -145,7 +153,7 @@ public class DesktopWorkspaceAgent {
             progress.accept(++step, label(role));
             String previous = handoff.toString();
             String result = audits.call(root.ownerId(), "WORKSPACE_" + role.name(), () -> {
-                var agent = create(root.id(), role);
+                var agent = create(root.id(), role, attachmentChatId);
                 agent.setMessageList(new ArrayList<>(history));
                 agent.setSkillInstructions(skillInstructions);
                 return agent.runFinalAnswer("用户目标：\n" + request + "\n前序交接（仅供核对）：\n"
@@ -225,7 +233,7 @@ public class DesktopWorkspaceAgent {
                 Instant.now(), 0, null, null, null, null));
     }
 
-    private ToolCallAgent create(String runId, Role role) {
+    private ToolCallAgent create(String runId, Role role, String attachmentChatId) {
         var workspaceCallbacks = Arrays.stream(ToolCallbacks.from(new Tools(bridge, runId, role)))
                 .filter(tool -> role.allows(Action.valueOf(tool.getToolDefinition().name())))
                 .map(tool -> Action.TEST.name().equals(tool.getToolDefinition().name())
@@ -235,6 +243,7 @@ public class DesktopWorkspaceAgent {
         var callbacks = java.util.stream.Stream.concat(Arrays.stream(workspaceCallbacks),
                 Arrays.stream(gateway.guard(ToolCallbacks.from(new SkillResourceTool(presets)))))
                 .toArray(org.springframework.ai.tool.ToolCallback[]::new);
+        if (sessionAttachments != null) callbacks = sessionAttachments.withTools(attachmentChatId, callbacks);
         var agent = new ToolCallAgent(callbacks, executor, Set.of(), false);
         agent.setName("workspace-" + role.name());
         agent.setChatClient(model);
@@ -263,6 +272,7 @@ public class DesktopWorkspaceAgent {
                     用一到两句自然语言交付复核结论。无需复述执行过程、测试命令或变更文件清单。
                     """;
         });
+        if (sessionAttachments != null) agent.setSystemPrompt(agent.getSystemPrompt() + sessionAttachments.context(attachmentChatId));
         return agent;
     }
 

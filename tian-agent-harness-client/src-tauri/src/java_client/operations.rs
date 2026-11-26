@@ -47,6 +47,7 @@ macro_rules! operations {
 
 operations! {
     Sessions => "sessions", SessionMessages => "session_messages", DeleteSession => "delete_session",
+    SessionAttachments => "session_attachments", UploadSessionAttachment => "upload_session_attachment", DeleteSessionAttachment => "delete_session_attachment",
     Spaces => "spaces", CreateSpace => "create_space", DeleteSpace => "delete_space",
     Files => "files", DeleteFile => "delete_file", UploadFile => "upload_file",
     Query => "knowledge_query", Retrieve => "knowledge_retrieve", WikiGraph => "wiki_graph",
@@ -83,6 +84,29 @@ impl JavaCall {
                 vec!["ai", "sessions", required_id()?, "messages"],
             ),
             DeleteSession => (Method::DELETE, vec!["ai", "sessions", required_id()?]),
+            SessionAttachments => (
+                Method::GET,
+                vec!["ai", "sessions", required_id()?, "attachments"],
+            ),
+            UploadSessionAttachment => (
+                Method::POST,
+                vec!["ai", "sessions", required_id()?, "attachments"],
+            ),
+            DeleteSessionAttachment => {
+                let attachment = self
+                    .body
+                    .as_ref()
+                    .and_then(|value| value.get("attachmentId"))
+                    .and_then(Value::as_str)
+                    .filter(|value| {
+                        value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    })
+                    .ok_or_else(invalid)?;
+                (
+                    Method::DELETE,
+                    vec!["ai", "sessions", required_id()?, "attachments", attachment],
+                )
+            }
             Spaces => (Method::GET, vec!["knowledge-base", "spaces"]),
             CreateSpace => (Method::POST, vec!["knowledge-base", "spaces"]),
             DeleteSpace => (
@@ -137,24 +161,35 @@ impl JavaCall {
             ClearSearch => (Method::DELETE, vec!["tool-settings", "search"]),
         };
         let mut request = connection.request(method, &segments)?;
-        if matches!(self.operation, UploadFile) {
+        if matches!(self.operation, UploadFile | UploadSessionAttachment) {
             let Upload {
                 filename,
                 bytes,
                 metadata,
             } = self.upload.ok_or_else(invalid)?;
-            if bytes.len() > 12 * 1024 * 1024
+            let limit = if matches!(self.operation, UploadSessionAttachment) {
+                20
+            } else {
+                12
+            };
+            if bytes.len() > limit * 1024 * 1024
                 || filename.trim().is_empty()
                 || filename.contains(['/', '\\', '\0'])
             {
                 return Err(JavaError::new(
                     "java_request",
-                    "请选择不超过 12 MiB 的本地文件。",
+                    format!("请选择不超过 {limit} MiB 的本地文件。"),
                 ));
             }
-            let mut form = Form::new()
-                .text("spaceId", self.space_id.ok_or_else(invalid)?)
-                .part("file", Part::bytes(bytes).file_name(filename));
+            let mut form = Form::new().part("file", Part::bytes(bytes).file_name(filename));
+            if matches!(self.operation, UploadFile) {
+                form = form.text("spaceId", self.space_id.ok_or_else(invalid)?);
+            } else {
+                form = form.text("workspace", "true");
+                if let Some(space) = self.space_id {
+                    form = form.text("spaceId", space);
+                }
+            }
             if let Some(meta) = metadata {
                 form = form
                     .text("issuer", meta.issuer)
@@ -171,8 +206,10 @@ impl JavaCall {
         if let Some(space) = self.space_id {
             request = request.query(&[("spaceId", space)]);
         }
-        if let Some(payload) = self.body {
-            request = request.json(&payload);
+        if !matches!(self.operation, DeleteSessionAttachment) {
+            if let Some(payload) = self.body {
+                request = request.json(&payload);
+            }
         }
         Ok(request)
     }
@@ -191,6 +228,71 @@ fn upsert<'a>(collection: &'a str, id: Option<&'a str>) -> (Method, Vec<&'a str>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_attachments_use_separate_conversation_endpoints()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let connection = Connection {
+            port: 8080,
+            base_url: String::new(),
+            token: "fixture-token".into(),
+        };
+        for (operation, method, suffix) in [
+            ("sessionAttachments", Method::GET, ""),
+            (
+                "deleteSessionAttachment",
+                Method::DELETE,
+                "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ),
+            ("uploadSessionAttachment", Method::POST, ""),
+        ] {
+            let call: JavaCall = serde_json::from_value(serde_json::json!({
+                "operation": operation, "id": "chat-one", "spaceId": "northstar",
+                "body": { "attachmentId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+                "upload": { "filename": "report.txt", "bytes": [104, 105] }
+            }))?;
+            let request = call.build(&connection)?.build()?;
+            assert_eq!(*request.method(), method);
+            assert_eq!(
+                request.url().path(),
+                format!("/api/ai/sessions/chat-one/attachments{suffix}")
+            );
+            assert!(!request.url().path().contains("knowledge-base"));
+            if method == Method::POST {
+                assert!(
+                    request
+                        .headers()
+                        .get("content-type")
+                        .unwrap()
+                        .to_str()?
+                        .starts_with("multipart/form-data;")
+                );
+            } else {
+                assert!(
+                    request
+                        .url()
+                        .query_pairs()
+                        .any(|(key, value)| key == "spaceId" && value == "northstar")
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn session_attachment_delete_rejects_path_injection() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let connection = Connection {
+            port: 8080,
+            base_url: String::new(),
+            token: "fixture-token".into(),
+        };
+        let call: JavaCall = serde_json::from_value(serde_json::json!({
+            "operation": "deleteSessionAttachment", "id": "chat-one", "body": { "attachmentId": "../other" }
+        }))?;
+        assert!(call.build(&connection).is_err());
+        Ok(())
+    }
 
     #[test]
     fn shared_history_uses_web_session_scope() -> Result<(), Box<dyn std::error::Error>> {

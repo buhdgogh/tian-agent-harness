@@ -5,10 +5,9 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tianaiagent.domain.agent.model.entity.ToolAuditRecord;
 import com.tianaiagent.domain.agent.model.entity.AgentRun;
 
-import org.springframework.ai.chat.model.ToolContext;
+import com.tianaiagent.domain.agent.service.middleware.AgentMiddlewarePipeline;
+import com.tianaiagent.domain.agent.service.middleware.ToolMiddleware;
 import org.springframework.ai.tool.ToolCallback;
-import org.springframework.ai.tool.definition.ToolDefinition;
-import org.springframework.ai.tool.metadata.ToolMetadata;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.core.task.AsyncTaskExecutor;
@@ -23,17 +22,20 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.Callable;
 import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 
 /**
- * 统一工具执行边界：白/黑名单、参数大小、并发、超时和审计。
+ * 统一工具执行边界：黑名单、参数大小、并发、超时和审计。
  * 高风险工具默认关闭，避免模型因提示词注入获得任意系统权限。
  */
 @Service
 public class ToolGateway {
+    private final AgentMiddlewarePipeline middleware;
+    private final ToolMiddleware auditMiddleware = this::auditInvocation;
+    private final ToolMiddleware policyMiddleware = this::checkPolicy;
+    private final ToolMiddleware executionMiddleware = this::executeTool;
     private final ObjectMapper mapper;
     private final Set<String> blockedTools;          // 黑名单集合
     private final int maxArgumentChars;              // 参数大小限制
@@ -50,7 +52,8 @@ public class ToolGateway {
             @Value("${agent.tool-gateway.max-concurrency:8}") int maxConcurrency,
             @Value("${agent.tool-gateway.audit-capacity:500}") int auditCapacity,
             @Qualifier("toolGatewayExecutor") AsyncTaskExecutor executor,
-            ObjectMapper mapper) {
+            ObjectMapper mapper, AgentMiddlewarePipeline middleware) {
+        this.middleware = middleware;
         this.mapper = mapper;
         this.blockedTools = Set.copyOf(blockedTools);
         this.maxArgumentChars = maxArgumentChars;
@@ -60,77 +63,63 @@ public class ToolGateway {
         this.auditCapacity = auditCapacity;
     }
 
-    /**
-     *
-     * @param callbacks
-     * @return 返回一个包装后的 ToolCallback
-     */
     public ToolCallback[] guard(ToolCallback[] callbacks) {
-        return Arrays.stream(callbacks)          // 1. 把数组转为流
-                .map(this::guard)                // 2. 对每个元素调用单参数 guard 方法
-                .toArray(ToolCallback[]::new);   // 3. 收集回新数组
+        return Arrays.stream(callbacks).map(this::guard).toArray(ToolCallback[]::new);
     }
 
-    /** 将Tool进行改写封装，主要就是call方法，call方法调用execute方法
-     *  execute方法中定义工具的黑白名单校验、参数大小、并发限制、超时控制、审计记录
-     *  execute方法只做校验，真实的运行还是ToolCallback类中的call方法
-     */
+    /** 通过统一中间件链包装工具，保留强制校验、执行限制与审计。 */
     public ToolCallback guard(ToolCallback delegate) {
         return guard(delegate, timeoutSeconds);
     }
 
     ToolCallback guard(ToolCallback delegate, long invocationTimeoutSeconds) {
-        return new ToolCallback() {
-            @Override public ToolDefinition getToolDefinition() { return delegate.getToolDefinition(); }
-            @Override public ToolMetadata getToolMetadata() { return delegate.getToolMetadata(); }
-            @Override public String call(String arguments) {
-                return execute(delegate, arguments, invocationTimeoutSeconds, () -> delegate.call(arguments));
-            }
-            @Override public String call(String arguments, ToolContext context) {
-                return execute(delegate, arguments, invocationTimeoutSeconds, () -> delegate.call(arguments, context));
-            }
-        };
+        return middleware.wrapTool(delegate, invocationTimeoutSeconds, auditMiddleware, policyMiddleware, executionMiddleware);
     }
 
-    /**
-     * 工具的执行函数
-     * @param callback 被包装的原始工具回调
-     * @param arguments 工具调用的参数（JSON 字符串）
-     * @param invocation 实际执行工具的 Lambda 表达式
-     * @return 工具调用结果
-     */
-    private String execute(ToolCallback callback, String arguments, long invocationTimeoutSeconds, Callable<String> invocation) {
-        String toolName = callback.getToolDefinition().name();
-        long started = System.nanoTime();
-        String auditId = UUID.randomUUID().toString().replace("-", "");
-        // 根据参数的信息计算sha256，计算工具调用次数，做好审计
-        String digest = digest(arguments);
+    private ToolMiddleware.Result checkPolicy(ToolMiddleware.Invocation invocation, ToolMiddleware.Call next) {
+        String name = invocation.callback().getToolDefinition().name();
+        if (blockedTools.contains(name)) {
+            return new ToolMiddleware.Result("Tool blocked by gateway policy: " + name, "BLOCKED", "工具未获授权");
+        }
+        if (invocation.arguments() != null && invocation.arguments().length() > maxArgumentChars) {
+            return new ToolMiddleware.Result("Tool arguments exceed gateway limit", "REJECTED", "参数超过大小限制");
+        }
+        return next.invoke(invocation);
+    }
 
-        if (blockedTools.contains(toolName)) {  // 黑名单校验
-            audit(auditId, toolName, "BLOCKED", started, digest, "工具未获授权");
-            return "Tool blocked by gateway policy: " + toolName;
-        }
-        if (arguments != null && arguments.length() > maxArgumentChars) {  // 参数大小控制
-            audit(auditId, toolName, "REJECTED", started, digest, "参数超过大小限制");
-            return "Tool arguments exceed gateway limit";
-        }
+    private ToolMiddleware.Result executeTool(ToolMiddleware.Invocation invocation, ToolMiddleware.Call next) {
         boolean acquired = false;
-        Future<String> future = null;
-        try {  // 并发限制
+        Future<ToolMiddleware.Result> future = null;
+        try {
             acquired = permits.tryAcquire(1, TimeUnit.SECONDS);
             if (!acquired) throw new IllegalStateException("工具网关并发已满");
-            future = executor.submit(invocation);
-            String result = future.get(invocationTimeoutSeconds, TimeUnit.SECONDS);
-            String failure = resultFailure(result);
-            audit(auditId, toolName, failure == null ? "SUCCESS" : "FAILED", started, digest, failure);
-            return result;
-        } catch (Exception e) {
+            future = executor.submit(() -> next.invoke(invocation));
+            return future.get(invocation.timeoutSeconds(), TimeUnit.SECONDS);
+        } catch (Exception failure) {
             if (future != null) future.cancel(true);
-            audit(auditId, toolName, "FAILED", started, digest, e.getMessage());
-            return "Tool execution failed: " + e.getMessage();
+            if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
+            return new ToolMiddleware.Result("Tool execution failed: " + failure.getMessage(), "FAILED", failure.getMessage());
         } finally {
             if (acquired) permits.release();
         }
+    }
+
+    private ToolMiddleware.Result auditInvocation(ToolMiddleware.Invocation invocation, ToolMiddleware.Call next) {
+        String id = UUID.randomUUID().toString().replace("-", "");
+        long started = System.nanoTime();
+        String digest = digest(invocation.arguments());
+        ToolMiddleware.Result result;
+        try {
+            result = next.invoke(invocation);
+            if ("SUCCESS".equals(result.status())) {
+                String failure = resultFailure(result.value());
+                if (failure != null) result = new ToolMiddleware.Result(result.value(), "FAILED", failure);
+            }
+        } catch (RuntimeException failure) {
+            result = new ToolMiddleware.Result("Tool execution failed: " + failure.getMessage(), "FAILED", failure.getMessage());
+        }
+        audit(id, invocation.callback().getToolDefinition().name(), result.status(), started, digest, result.reason());
+        return result;
     }
 
     private String resultFailure(String result) {

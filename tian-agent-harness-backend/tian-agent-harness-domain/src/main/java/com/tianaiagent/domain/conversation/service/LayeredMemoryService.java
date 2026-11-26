@@ -1,5 +1,7 @@
 package com.tianaiagent.domain.conversation.service;
 
+import com.tianaiagent.domain.agent.service.advisor.ModelLoggingAdvisor;
+
 import com.tianaiagent.domain.conversation.adapter.port.SemanticMemoryGateway;
 import com.tianaiagent.domain.conversation.adapter.repository.ConversationSummaryStore;
 import com.tianaiagent.domain.conversation.adapter.repository.UserProfileStore;
@@ -57,6 +59,11 @@ public class LayeredMemoryService {
     private final ConcurrentHashMap<String, CompactionProgress> progress = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, AtomicInteger> generations = new ConcurrentHashMap<>();
     private final Set<String> pending = ConcurrentHashMap.newKeySet();
+    @jakarta.annotation.Resource private SessionAttachmentService sessionAttachments;
+
+    private boolean privateConversation(String conversationId) {
+        return sessionAttachments != null && sessionAttachments.isPrivateConversation(conversationId);
+    }
 
     public LayeredMemoryService(Optional<ConversationSummaryStore> summaries, Optional<UserProfileStore> profiles,
                                 Optional<SemanticMemoryGateway> semanticMemory,
@@ -73,7 +80,7 @@ public class LayeredMemoryService {
         this.profiles = profiles;
         this.semanticMemory = semanticMemory;
         this.semanticEnabled = semanticEnabled;
-        this.summarizer = ChatClient.builder(chatModel).build();
+        this.summarizer = ModelLoggingAdvisor.builder(chatModel).build();
         this.executor = executor;
         if (historyTokenBudget <= 0 || maxMessages < 2 || !Double.isFinite(triggerRatio)
                 || triggerRatio <= 0 || triggerRatio >= 1 || retryDelay == null || retryDelay.isNegative()) {
@@ -91,7 +98,7 @@ public class LayeredMemoryService {
         MemoryScope scope = scope(space, conversationId);
         List<String> blocks = new ArrayList<>();
         try {
-            profiles.flatMap(store -> store.find(scope.account())).ifPresent(profile -> {
+            if (!privateConversation(conversationId)) profiles.flatMap(store -> store.find(scope.account())).ifPresent(profile -> {
                 String facts = UserProfileFields.render(profile.facts(), UserProfileFields.FACTS);
                 String preferences = UserProfileFields.render(profile.preferences(), UserProfileFields.PREFERENCES);
                 if (!facts.isBlank()) blocks.add("用户已确认的信息：" + facts);
@@ -111,7 +118,7 @@ public class LayeredMemoryService {
             log.warn("读取当前会话摘要失败，继续本轮问答");
         }
 
-        if (semanticEnabled && semanticMemory.isPresent() && query != null && !query.isBlank()) {
+        if (!privateConversation(conversationId) && semanticEnabled && semanticMemory.isPresent() && query != null && !query.isBlank()) {
             try {
                 List<String> matches = semanticMemory.get().search(scope.namespace(), bounded(query, 2_000), semanticTopK)
                         .stream().filter(match -> scope.namespace().equals(match.ownerId()) && match.score() >= minimumScore
@@ -180,7 +187,7 @@ public class LayeredMemoryService {
 
             String previous = summaries.flatMap(store -> store.find(key))
                     .map(ConversationSummaryStore.Summary::summary).orElse("");
-            boolean canStoreSummary = semanticEnabled && semanticMemory.isPresent();
+            boolean canStoreSummary = !privateConversation(conversationId) && semanticEnabled && semanticMemory.isPresent();
             if (canStoreSummary && previous.isBlank()) {
                 try {
                     SemanticMemoryGateway gateway = semanticMemory.get();
@@ -215,35 +222,40 @@ public class LayeredMemoryService {
             String summary = bounded(digest.summary(), MAX_SUMMARY_CHARS);
             if (summary.isBlank()) return false;
 
-            boolean stored = !semanticEnabled || canStoreSummary;
-            var facts = profileFields(digest.facts(), UserProfileFields.FACTS.keySet());
-            var preferences = profileFields(digest.preferences(), UserProfileFields.PREFERENCES.keySet());
-            if (summaries.isPresent()) {
-                summaries.get().save(new ConversationSummaryStore.Summary(key, summary, List.copyOf(facts.values()),
-                        snapshot.size(), Instant.now().toString()));
-            }
-            try {
-                profiles.ifPresent(store -> store.merge(scope.account(),
-                        new Profile(facts, preferences)));
-            } catch (RuntimeException e) {
-                stored = false;
-                log.warn("更新用户画像失败，将在后续问答后重试");
-            }
-            if (canStoreSummary) {
+            // Check again after the model returns: an upload may have made this session private meanwhile.
+            Object privacyMonitor = sessionAttachments == null ? this : sessionAttachments.privacyMonitor(conversationId);
+            synchronized (privacyMonitor) {
+                boolean sessionPrivate = privateConversation(conversationId);
+                canStoreSummary = canStoreSummary && !sessionPrivate;
+                boolean stored = sessionPrivate || !semanticEnabled || canStoreSummary;
+                var facts = profileFields(digest.facts(), UserProfileFields.FACTS.keySet());
+                var preferences = profileFields(digest.preferences(), UserProfileFields.PREFERENCES.keySet());
+                if (summaries.isPresent()) {
+                    summaries.get().save(new ConversationSummaryStore.Summary(key, summary, List.copyOf(facts.values()),
+                            snapshot.size(), Instant.now().toString()));
+                }
                 try {
-                    semanticMemory.get().upsert(scope.namespace(), scope.memoryId(), summary,
-                            Map.of("type", "conversation_summary", "source_message_count", snapshot.size()));
+                    if (!sessionPrivate) profiles.ifPresent(store -> store.merge(scope.account(), new Profile(facts, preferences)));
                 } catch (RuntimeException e) {
                     stored = false;
-                    log.warn("写入 Milvus 长期记忆失败，将在后续问答后重试");
+                    log.warn("更新用户画像失败，将在后续问答后重试");
                 }
+                if (canStoreSummary) {
+                    try {
+                        semanticMemory.get().upsert(scope.namespace(), scope.memoryId(), summary,
+                                Map.of("type", "conversation_summary", "source_message_count", snapshot.size()));
+                    } catch (RuntimeException e) {
+                        stored = false;
+                        log.warn("写入 Milvus 长期记忆失败，将在后续问答后重试");
+                    }
+                }
+                if (stored) {
+                    state.tokens = 0;
+                    state.messages = 0;
+                    state.retryAfter = 0;
+                }
+                return stored;
             }
-            if (stored) {
-                state.tokens = 0;
-                state.messages = 0;
-                state.retryAfter = 0;
-            }
-            return stored;
         }
     }
 

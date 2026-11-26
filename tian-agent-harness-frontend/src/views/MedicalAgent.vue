@@ -6,6 +6,8 @@
     @send-message="send" @stop-generation="stop">
     <template #composer-actions>
       <div class="composer-options">
+        <SessionAttachments ref="attachments" :chat-id="chatIdProp" :space-id="spaceId" :ensure-chat-id="ensureAttachmentId"
+          :disabled="status === 'connecting'" @uploaded="emit('update-history')" />
         <span v-if="workspaceLocked" class="ui-pill workspace-button" :title="workspace.name"><WorkspaceIcon name="documents" />
           <span class="workspace-name">工作区 · {{ workspace.name }}</span>
         </span>
@@ -47,6 +49,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import ChatRoom from '../components/ChatRoom.vue'
+import SessionAttachments from '../components/SessionAttachments.vue'
 import WorkspaceIcon from '../components/WorkspaceIcon.vue'
 import { streamAgentDispatch, getSessionMessages, getTask, getAgentPresets, getApiToken, replyWorkspaceRead } from '../api'
 import { readLocalWorkspace } from '../utils/localWorkspace'
@@ -64,6 +67,7 @@ const props = defineProps({
 const configuredFreeModels = computed(() => props.openCodeFree?.hasApiKey ? props.openCodeFree.models ?? [] : [])
 const emit = defineEmits(['update-history', 'update-chat-id', 'chat-activity', 'update:modelProviderId'])
 const chatRoom = ref(null)
+const attachments = ref(null)
 const workspace = shallowRef(null)
 const workspaceError = ref('')
 const pickingWorkspace = ref(false)
@@ -218,7 +222,15 @@ function showTask(target, task) {
   pollTimers.add(timer)
 }
 
+function ensureAttachmentId() {
+  if (props.chatIdProp) return props.chatIdProp
+  localChatId ||= newChatId('agent')
+  emit('update-chat-id', localChatId)
+  return localChatId
+}
+
 async function send(text) {
+  if (attachments.value?.pending) { nextTick(() => chatRoom.value?.restoreInput(text)); return }
   if (status.value === 'connecting') return
   const selectionScope = version
   const restoreDraft = () => nextTick(() => {
@@ -228,7 +240,7 @@ async function send(text) {
     restoreDraft()
     return
   }
-  const chatId = props.chatIdProp || newChatId('agent')
+  const chatId = props.chatIdProp || localChatId || newChatId('agent')
   const root = workspace.value
   workspaceError.value = ''
   if (root) {

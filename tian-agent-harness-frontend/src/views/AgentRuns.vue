@@ -8,7 +8,7 @@
     </header>
     <p v-if="error" role="alert" class="ui-notice error">{{ error }}</p>
     <div class="workspace">
-      <section class="ui-panel runs" aria-label="运行列表">
+      <section class="ui-panel runs" aria-label="运行列表" tabindex="0">
         <div class="list-head"><h2>{{ taskId ? '关联任务的运行' : '最近运行' }}</h2><span class="ui-pill">{{ visibleRuns.length }} 条</span></div>
         <RouterLink v-if="taskId" to="/agent-runs" class="back">查看全部运行</RouterLink>
         <p v-if="!visibleRuns.length && !loading" class="muted">{{ taskId ? '最近运行中暂无该任务的审计记录。' : '当前身份暂无运行记录。' }}</p>
@@ -18,7 +18,7 @@
           <small>{{ time(run.startedAt) }} · {{ duration(run.elapsedMs) }} · {{ run.eventCount }} 条事件</small>
         </button>
       </section>
-      <section v-if="detail" class="ui-panel detail" aria-label="运行详情">
+      <section v-if="detail" class="ui-panel detail" aria-label="运行详情" tabindex="0">
         <div class="detail-head">
           <div><h2>{{ runName(detail.summary.kind) }}</h2><code>{{ detail.summary.id }}</code></div>
           <span class="ui-pill" :data-tone="statusTone(detail.summary.status)">{{ label(detail.summary.status) }}</span>
@@ -183,10 +183,12 @@ onBeforeUnmount(() => clearInterval(timer))
 </script>
 
 <style scoped>
-.workspace { display:grid; grid-template-columns:minmax(220px, 280px) minmax(0, 1fr); align-items:start; gap:14px; }
+.audit { display:flex; flex:1; flex-direction:column; min-height:0; overflow:hidden; }
+.audit > .ui-page-heading,.audit > .ui-notice { flex-shrink:0; }
+.workspace { display:grid; flex:1; min-height:0; grid-template-columns:minmax(220px, 280px) minmax(0, 1fr); grid-auto-rows:minmax(0,1fr); align-items:stretch; gap:14px; overflow:hidden; }
 .ui-page-heading button svg { width:16px; height:16px; }
 .ui-notice { margin-bottom:12px; }
-.runs,.detail { padding:14px; }
+.runs,.detail { min-height:0; padding:14px; overflow-y:scroll; overscroll-behavior-y:contain; scrollbar-gutter:stable; }
 .list-head,.detail-head,.events-head { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
 .list-head { padding-bottom:8px; }
 h2 { font-size:15px; }
@@ -231,6 +233,6 @@ td small { font-size:11px; }
 .bar.TOOL,.bar.CACHE.HIT { background:#19826d; }
 .bar.FAILED,.bar.TIMEOUT,.bar.BLOCKED,.bar.REJECTED { background:#ca4d62; }
 .empty { padding:33px 12px; color:var(--muted); text-align:center; }
-@media (max-width:820px) { .workspace { grid-template-columns:1fr; } .runs { max-height:260px; overflow:auto; } }
+@media (max-width:820px) { .workspace { grid-template-columns:1fr; grid-template-rows:minmax(0,1fr) minmax(0,2fr); } }
 @media (max-width:500px) { .metrics { grid-template-columns:repeat(2,1fr); } }
 </style>

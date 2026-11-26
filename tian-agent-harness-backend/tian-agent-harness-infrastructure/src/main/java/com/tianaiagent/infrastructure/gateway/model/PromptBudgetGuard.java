@@ -1,5 +1,9 @@
 package com.tianaiagent.infrastructure.gateway.model;
 
+import com.tianaiagent.domain.agent.service.middleware.ModelMiddleware;
+import org.springframework.ai.chat.model.ChatResponse;
+import reactor.core.publisher.Flux;
+
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.benmanes.caffeine.cache.Cache;
@@ -34,7 +38,17 @@ import java.util.Locale;
 import java.util.Map;
 
 /** Local preflight of every routed request. No prompt text is retained in the token cache or trace. */
-public final class PromptBudgetGuard {
+public final class PromptBudgetGuard implements ModelMiddleware {
+    @Override public ChatResponse call(Invocation invocation, Call next) {
+        return next.call(invocation.withPrompt(prepare(invocation.provider(), invocation.model(), invocation.prompt(),
+                invocation.defaults(), invocation.run())));
+    }
+
+    @Override public Flux<ChatResponse> stream(Invocation invocation, Stream next) {
+        return Flux.defer(() -> next.stream(invocation.withPrompt(prepare(invocation.provider(),
+                invocation.model(), invocation.prompt(), invocation.defaults(), invocation.run()))));
+    }
+
     private final EncodingRegistry encodings = Encodings.newLazyEncodingRegistry();
     private final ObjectMapper json = new ObjectMapper();
     private final Cache<TokenKey, Integer> counts;

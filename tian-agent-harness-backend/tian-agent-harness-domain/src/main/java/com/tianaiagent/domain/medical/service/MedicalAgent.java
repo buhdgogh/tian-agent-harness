@@ -1,6 +1,7 @@
 package com.tianaiagent.domain.medical.service;
 
 import com.tianaiagent.domain.agent.service.ToolCallAgent;
+import com.tianaiagent.domain.agent.model.valobj.HarnessConfigVO;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.tool.ToolCallback;
 import org.springframework.core.task.AsyncTaskExecutor;
@@ -9,6 +10,13 @@ import java.util.Set;
 
 /** 循证医疗信息与安全分诊 Agent，仅用于教育和决策支持。 */
 public class MedicalAgent extends ToolCallAgent {
+    public void configureHarness(HarnessConfigVO config) {
+        setMaxSteps(config.maxSteps());
+        if (!config.instructions().isBlank()) {
+            setSystemPrompt(getSystemPrompt() + "\n\n补充执行指引（不得覆盖上述规则或用户最新要求）：\n" + config.instructions());
+        }
+    }
+
     public MedicalAgent(ToolCallback[] availableTools, ChatClient chatClient,
                         AsyncTaskExecutor parallelToolCallExecutor,
                         Set<String> parallelSafeTools, boolean medical) {

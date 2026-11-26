@@ -1,5 +1,8 @@
 package com.tianaiagent.config;
 
+import com.tianaiagent.domain.agent.adapter.repository.HarnessRevisionRepository;
+import com.tianaiagent.infrastructure.adapter.repository.agent.FileHarnessRevisionRepository;
+
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tianaiagent.domain.agent.adapter.repository.AgentPresetStore;
 import com.tianaiagent.domain.agent.adapter.repository.AgentRunRepository;
@@ -34,6 +37,12 @@ import java.net.URI;
 @Configuration(proxyBeanMethods = false)
 @EnableScheduling
 class WorkspacePersistenceConfiguration {
+    @Bean
+    HarnessRevisionRepository harnessRevisionRepository(ObjectMapper mapper) {
+        return new FileHarnessRevisionRepository(
+                java.nio.file.Path.of(FileConstant.FILE_SAVE_DIR, "harness-revisions"), mapper);
+    }
+
     @Bean
     ToolCredentialStore toolCredentialStore(ObjectProvider<MysqlWorkspaceDatabase> mysql) {
         var database = mysql.getIfAvailable();

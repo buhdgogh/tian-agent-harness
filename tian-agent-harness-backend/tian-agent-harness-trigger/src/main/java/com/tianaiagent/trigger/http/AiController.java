@@ -1,11 +1,15 @@
 package com.tianaiagent.trigger.http;
 
+import com.tianaiagent.domain.agent.adapter.port.AgentDispatchOutput;
+
+import com.tianaiagent.domain.medical.model.valobj.IntentRoutingDecisionVO;
+
 import com.fasterxml.jackson.databind.JsonNode;
 import com.tianaiagent.api.medical.ChatRequest;
 import com.tianaiagent.api.medical.MedicalEvidenceReport;
 import com.tianaiagent.domain.agent.adapter.port.StreamOutput;
 import com.tianaiagent.domain.medical.service.MedicalAdvisorService;
-import com.tianaiagent.domain.agent.service.MedicalDispatchService;
+import com.tianaiagent.domain.agent.service.IAgentDispatchService;
 import com.tianaiagent.domain.agent.service.AgentRunAudit;
 import com.tianaiagent.domain.agent.service.AgentRunContext;
 import com.tianaiagent.domain.agent.service.AgentPresetService;
@@ -14,11 +18,12 @@ import com.tianaiagent.domain.agent.service.DesktopWorkspaceAgent;
 import com.tianaiagent.domain.medical.service.MedicalAgentService;
 import com.tianaiagent.domain.medical.service.MedicalSafetyService;
 import com.tianaiagent.domain.conversation.service.ConversationScope;
+import com.tianaiagent.domain.conversation.service.SessionAttachmentService;
 import com.tianaiagent.domain.conversation.adapter.port.ConversationMemoryRegistry;
 import com.tianaiagent.domain.conversation.model.valobj.ConversationSummary;
 import com.tianaiagent.domain.knowledge.model.entity.KnowledgeSpace;
 import com.tianaiagent.domain.knowledge.service.KnowledgeBaseService;
-import com.tianaiagent.domain.medical.service.MedicalIntentRouter;
+import com.tianaiagent.domain.medical.service.IMedicalIntentRoutingService;
 import com.tianaiagent.domain.task.model.aggregate.TaskRecord;
 import com.tianaiagent.trigger.security.RequestIdentity;
 import com.tianaiagent.types.exception.ModelUnavailableException;
@@ -58,7 +63,7 @@ public class AiController {
     @Resource
     private MedicalAgentService agentService;
 
-    @Resource private MedicalDispatchService dispatchService;
+    @Resource private IAgentDispatchService dispatchService;
     @Resource private KnowledgeBaseService knowledgeBaseService;
     @Resource private AgentRunAudit runAudit;
     @Resource(name = "agentStreamExecutor") private AsyncTaskExecutor agentStreamExecutor;
@@ -67,6 +72,7 @@ public class AiController {
     @Resource private MedicalSafetyService medicalSafety;
     @Resource private LocalWorkspaceReads localWorkspaces;
     @Resource private DesktopWorkspaceAgent desktopWorkspaceAgent;
+    @Resource private SessionAttachmentService sessionAttachments;
 
     @GetMapping("/sessions")
     public List<ConversationSummary> listSessions(
@@ -92,6 +98,7 @@ public class AiController {
             case "rag" -> advisorService.clearRagChat(chatId);
             default -> advisorService.clearChat(chatId);
         }
+        sessionAttachments.clear(chatId);
         return true;
     }
 
@@ -261,7 +268,7 @@ public class AiController {
                         context.addAll(supplementalHistory);
                         try {
                             desktopWorkspaceAgent.run(request.message(), plan, run, skillInstructions, context,
-                                    output::workspacePhase, text -> { turnAnswer.append(text); output.delta(text); });
+                                    output::workspacePhase, text -> { turnAnswer.append(text); output.delta(text); }, conversation.chatId());
                         } catch (RuntimeException failure) {
                             turnAnswer.append("\n本轮执行中断，未确认完成。");
                             throw failure;
@@ -463,7 +470,7 @@ public class AiController {
         }
     }
 
-    private static final class SseDispatchOutput implements MedicalDispatchService.Output {
+    private static final class SseDispatchOutput implements AgentDispatchOutput {
         private final SseEmitter emitter;
         private final AgentRunAudit.Run run;
         private final Runnable closeWorkspace;
@@ -494,7 +501,7 @@ public class AiController {
             send("run", Map.of("runId", run.id()));
             run.onUsage(usage -> send("usage", usage));
         }
-        @Override public void route(MedicalIntentRouter.RoutingDecision decision) { send("route", decision); }
+        @Override public void route(IntentRoutingDecisionVO decision) { send("route", decision); }
         @Override public void workflow(TaskRecord task) { send("task", task); }
         @Override public void thinking(int step) { send("thinking", Map.of("step", step)); }
         @Override public void delta(String text) { send("delta", Map.of("text", text)); }

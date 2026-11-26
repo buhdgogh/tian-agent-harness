@@ -23,6 +23,7 @@ export interface Diagnostic {
 
 type Operation =
   | 'sessions' | 'sessionMessages' | 'deleteSession'
+  | 'sessionAttachments' | 'uploadSessionAttachment' | 'deleteSessionAttachment'
   | 'spaces' | 'createSpace' | 'deleteSpace' | 'files' | 'deleteFile' | 'uploadFile'
   | 'query' | 'retrieve' | 'wikiGraph' | 'wikiPage' | 'compileWiki' | 'ragEvaluation'
   | 'tasks' | 'task' | 'cancelTask' | 'workflow' | 'runs' | 'run' | 'trace' | 'toolAudits'

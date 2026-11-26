@@ -1,5 +1,7 @@
 package com.tianaiagent.domain.agent.service;
 
+import com.tianaiagent.domain.agent.service.advisor.ModelLoggingAdvisor;
+
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tianaiagent.domain.agent.adapter.repository.AgentPresetStore;
 import com.tianaiagent.domain.agent.adapter.repository.AgentPresetStore.SkillSummary;
@@ -30,7 +32,7 @@ public class AgentPresetService {
 
     public AgentPresetService(AgentPresetStore store, @Qualifier("dashscopeChatModel") ChatModel model, ObjectMapper json) {
         this.store = store;
-        this.skillMatcher = ChatClient.builder(model).build();
+        this.skillMatcher = ModelLoggingAdvisor.builder(model).build();
         this.json = json;
     }
 

@@ -8,12 +8,16 @@
       :medical="medical" :title="medical ? '医疗空间问答' : '知识助手'"
       :subtitle="medical ? '基于当前医疗空间整理资料与来源' : '选择一个空间可检索其中的全部文档，也可直接对话'"
       :welcome-icon="medical ? '⚕' : '◇'" :suggestions="suggestions"
-      @send-message="send" @stop-generation="stop" />
+      @send-message="send" @stop-generation="stop">
+      <template #composer-actions><SessionAttachments ref="attachments" :chat-id="chatIdProp" :space-id="spaceId"
+        :memory-type="historyType" :ensure-chat-id="ensureId" :disabled="status === 'connecting'" @uploaded="emit('update-history')" /></template>
+    </ChatRoom>
   </div>
 </template>
 <script setup>
-import {computed,onBeforeUnmount,ref,watch} from 'vue'
+import {computed,nextTick,onBeforeUnmount,ref,watch} from 'vue'
 import ChatRoom from '../components/ChatRoom.vue'
+import SessionAttachments from '../components/SessionAttachments.vue'
 import {chatWithTools,chatWithKnowledge,createMedicalEvidenceReport,getSessionMessages,streamKnowledgeChat} from '../api'
 import {apiError,chunkText,emergencyMessage,newChatId,normalizeHistory,normalizeSources,retryAfterSeconds} from '../utils/medical'
 const props=defineProps({chatIdProp:String,spaceId:String,medical:Boolean,modeProp:{type:String,default:'chat'}})
@@ -21,6 +25,7 @@ const emit=defineEmits(['update-history','update-chat-id','update-mode'])
 const messages=ref([]),status=ref('disconnected'),emergency=ref('')
 const mode=computed({get:()=>props.modeProp,set:value=>emit('update-mode',value)})
 const historyType=computed(()=>mode.value==='rag'?'rag':'medical')
+const attachments=ref(null)
 const locallyCreatedChatId=ref('')
 let controller=null
 let requestVersion=0
@@ -51,6 +56,7 @@ const addError=error=>{
 }
 const checkEmergency=value=>{const hit=props.medical&&emergencyMessage(value);if(hit){emergency.value=hit;status.value='emergency';controller?.abort()}}
 const send=async text=>{
+  if(attachments.value?.pending){nextTick(()=>chat.value?.restoreInput(text));return}
   if(status.value==='connecting')return
   const version=++requestVersion
   emergency.value='';const id=ensureId();messages.value.push({content:text,isUser:true,time:Date.now()});status.value='connecting'

@@ -4,5 +4,6 @@ public enum TaskType {
     AGENT_WORKFLOW,
     DOCUMENT_INDEX,
     RAG_EVALUATION,
+    HARNESS_EVOLUTION,
     WIKI_COMPILE
 }

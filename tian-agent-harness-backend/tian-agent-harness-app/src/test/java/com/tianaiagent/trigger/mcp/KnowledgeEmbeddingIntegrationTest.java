@@ -3,7 +3,7 @@ package com.tianaiagent.trigger.mcp;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
-import com.tianaiagent.TianAiAgentAdminApplication;
+import com.tianaiagent.TianAgentApp;
 import com.tianaiagent.domain.agent.adapter.repository.ModelProviderStore;
 import com.tianaiagent.domain.knowledge.service.IndexService;
 import org.junit.jupiter.api.AfterAll;
@@ -36,7 +36,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-@SpringBootTest(classes = TianAiAgentAdminApplication.class, properties = {
+@SpringBootTest(classes = TianAgentApp.class, properties = {
         "agent.persistence.mysql.enabled=false",
         "agent.access.admin-token=embedding-admin-token-123456789",
         "agent.access.users[0].id=embedding_reader",

@@ -21,6 +21,31 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
 class RoutedChatModelTest {
+    @Test void pinnedEvaluationDoesNotFailOverToAnotherModel() {
+        var primary = mock(ChatModel.class);
+        var backup = mock(ChatModel.class);
+        when(primary.call(any(Prompt.class))).thenThrow(unavailable());
+        var pinned = router(primary, backup).pinForEvaluation();
+        assertThat(pinned.identity()).isEqualTo("first/first");
+        assertThatThrownBy(() -> pinned.model().call(PROMPT)).isInstanceOf(RuntimeException.class);
+        verifyNoInteractions(backup);
+    }
+
+    @Test void pinnedEvaluationRetainsItsModelWhenPersonalSettingsChange() {
+        var first = mock(ChatModel.class);
+        var replacement = mock(ChatModel.class);
+        when(first.call(any(Prompt.class))).thenReturn(RESPONSE);
+        var audit = new com.tianaiagent.domain.agent.service.AgentRunAudit(
+                mock(com.tianaiagent.domain.agent.adapter.repository.AgentRunRepository.class));
+        var run = audit.start("alice", "HARNESS_EVOLUTION", null);
+        var router = router(first, replacement);
+        router.prepareTargets("alice", List.of(target("first", 0, first)), true).run();
+        var pinned = com.tianaiagent.domain.agent.service.AgentRunContext.within(run, router::pinForEvaluation);
+        router.prepareTargets("alice", List.of(target("replacement", 0, replacement)), true).run();
+        assertThat(com.tianaiagent.domain.agent.service.AgentRunContext.within(run,
+                () -> pinned.model().call(PROMPT))).isSameAs(RESPONSE);
+        verifyNoInteractions(replacement);
+    }
     private static final Prompt PROMPT = new Prompt("test");
     private static final ChatResponse RESPONSE = new ChatResponse(List.of(new Generation(new AssistantMessage("ok"))));
 

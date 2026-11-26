@@ -1,7 +1,5 @@
 # Tian Agent Harness 工作台
 
-项目模块与产物统一使用 `tian-agent-harness-*` 命名。数据库名、Java 包名和桌面应用标识沿用原值以保持数据兼容。若 Windows 因目录占用未完成最外层或后端目录改名，请先停止后端并关闭相关 IDE/终端，再从项目外运行后端 `docs/scripts/finish-project-rename.ps1`，完成后重新打开项目并刷新 Maven。
-
 Tian 是一个用于智能问答、任务编排和工具调用的 AI Agent 工作台。Agent 可以直接对话，也可以检索选定的知识库并带来源回答。知识库支持按主题导入资料和浏览 Wiki 图谱，内置的 `medical` 空间用于管理医疗资料。桌面端还支持在 Docker 工作区内执行命令和读写文件。
 
 ## 工作台

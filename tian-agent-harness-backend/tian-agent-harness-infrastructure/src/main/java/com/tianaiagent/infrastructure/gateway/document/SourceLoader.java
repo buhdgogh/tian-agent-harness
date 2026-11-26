@@ -39,13 +39,14 @@ public class SourceLoader implements DocumentSource {
             rejectPrivateAddress(uri);
             HttpRequest request = HttpRequest.newBuilder(uri).timeout(Duration.ofMinutes(5)).GET().build();
             HttpResponse<InputStream> response = http.send(request, HttpResponse.BodyHandlers.ofInputStream());
-            if (response.statusCode() / 100 != 2) throw new IllegalStateException("下载文档失败 HTTP " + response.statusCode());
-            long declared = response.headers().firstValueAsLong("Content-Length").orElse(-1);
-            if (declared > properties.getMaxSourceBytes()) throw new IllegalArgumentException("文件超过大小限制");
             try (InputStream input = response.body()) {
+                if (response.statusCode() / 100 != 2) throw new IllegalStateException("下载文档失败 HTTP " + response.statusCode());
+                long declared = response.headers().firstValueAsLong("Content-Length").orElse(-1);
+                if (declared > properties.getMaxSourceBytes()) throw new IllegalArgumentException("文件超过大小限制");
                 byte[] bytes = readLimited(input, properties.getMaxSourceBytes());
                 String path = uri.getPath();
-                String name = path == null || path.isBlank() ? "remote-document" : Path.of(path).getFileName().toString();
+                String name = path == null || path.isBlank() || path.endsWith("/")
+                        ? "remote-document" : path.substring(path.lastIndexOf('/') + 1);
                 return new LoadedSource(bytes, name, publicUri(uri));
             }
         } catch (InterruptedException e) {

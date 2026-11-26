@@ -148,6 +148,20 @@ export const chatWithTools = (body, signal) => request.post('/ai/chat/tools', bo
 export const chatWithKnowledge = (body, signal) => request.post('/ai/chat/rag', body, { signal })
 export const createMedicalEvidenceReport = (body, signal) => request.post('/ai/medical/evidence-report', body, { signal })
 
+export const listSessionAttachments = (chatId, spaceId, signal) => request.get(
+  `/ai/sessions/${encodeURIComponent(chatId)}/attachments`, { params: { spaceId, workspace: true }, signal }
+)
+export const uploadSessionAttachment = (chatId, spaceId, file, type = 'agent', signal) => {
+  const form = new FormData()
+  form.append('file', file)
+  return request.post(`/ai/sessions/${encodeURIComponent(chatId)}/attachments`, form,
+    { params: { spaceId, workspace: true, type }, signal })
+}
+export const deleteSessionAttachment = (chatId, spaceId, id, signal) => request.delete(
+  `/ai/sessions/${encodeURIComponent(chatId)}/attachments/${encodeURIComponent(id)}`,
+  { params: { spaceId, workspace: true }, signal }
+)
+
 export const getSessions = (type, spaceId) => request.get('/ai/sessions', { params: { type, spaceId, workspace: true } })
 export const getSessionMessages = (chatId, type, spaceId) => request.get(`/ai/sessions/${chatId}/messages`, { params: { type, spaceId, workspace: true } })
 export const deleteSession = (chatId, type, spaceId) => request.delete(`/ai/sessions/${chatId}`, { params: { type, spaceId, workspace: true } })

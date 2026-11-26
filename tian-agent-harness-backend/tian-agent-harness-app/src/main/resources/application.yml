@@ -45,7 +45,7 @@ spring:
   data:
     redis:
       host: localhost
-      port: ${REDIS_PORT:6379}
+      port: ${REDIS_PORT:16379}
       database: 0
       timeout: 3000ms
       lettuce:

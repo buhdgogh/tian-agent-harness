@@ -1,7 +1,7 @@
 package com.tianaiagent.trigger.mcp;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.tianaiagent.TianAiAgentAdminApplication;
+import com.tianaiagent.TianAgentApp;
 import com.tianaiagent.domain.task.service.AsyncTaskCenter;
 import com.tianaiagent.domain.agent.adapter.port.AgentTools;
 import com.tianaiagent.domain.agent.service.AgentRunAudit;
@@ -56,7 +56,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-@SpringBootTest(classes = TianAiAgentAdminApplication.class, properties = {
+@SpringBootTest(classes = TianAgentApp.class, properties = {
         "agent.models.ollama.enabled=false",
         "agent.persistence.mysql.enabled=false",
         "agent.access.mcp-token=mcp-reader-test-token-123456789",
