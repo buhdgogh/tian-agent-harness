@@ -75,8 +75,11 @@ public class ToolCallAgent extends ReActAgent {
     }
 
     private ToolCallingChatOptions chatOptions() {
+        var checkpoint = WorkflowStepCheckpoint.current();
+        var callbacks = toolSearch.callbacks();
+        if (checkpoint != null) callbacks = callbacks.stream().map(tool -> checkpoint.wrap(getCurrentStep(), tool)).toList();
         return ToolCallingChatOptions.builder()
-                .toolCallbacks(toolSearch.callbacks())
+                .toolCallbacks(callbacks)
                 .internalToolExecutionEnabled(false)
                 .build();
     }
@@ -108,10 +111,16 @@ public class ToolCallAgent extends ReActAgent {
     @Override
     public String think() {
         try {
+            var checkpoint = WorkflowStepCheckpoint.current();
+            if (checkpoint != null) {
+                var output = checkpoint.response(getCurrentStep(), () -> chatRequest().call().chatResponse().getResult().getOutput());
+                return acceptResponse(new ChatResponse(List.of(new Generation(output))));
+            }
             return acceptResponse(chatRequest().call().chatResponse());
         } catch (ModelUnavailableException e) {
             throw e;
         } catch (Exception e) {
+            if (WorkflowStepCheckpoint.current() != null) throw e;
             log.error(getName() + "的思考过程遇到了问题：" + e.getMessage());
             getMessageList().add(new AssistantMessage("处理时遇到了错误：" + e.getMessage()));
             shouldActFlag = false;
@@ -229,6 +238,8 @@ public class ToolCallAgent extends ReActAgent {
         } else {
             toolExecutionResult = executeToolCalls(prompt, assistantMessage, toolCalls);
         }
+        var checkpoint = WorkflowStepCheckpoint.current();
+        if (checkpoint != null) checkpoint.verifyToolResults();
         // 记录消息上下文，conversationHistory 已经包含了助手消息和工具调用返回的结果
         setMessageList(toolExecutionResult.conversationHistory());
         ToolResponseMessage toolResponseMessage = (ToolResponseMessage) CollUtil.getLast(toolExecutionResult.conversationHistory());

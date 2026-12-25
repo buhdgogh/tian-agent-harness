@@ -35,7 +35,16 @@ export interface ModelUsage {
   outputTokensPerSecond?: number | null
   estimated?: boolean
 }
+export interface WorkspaceChanges {
+  id: string
+  files: { path: string; kind: 'added' | 'modified' | 'deleted'; diff: string }[]
+  undone: boolean
+}
+export const undoWorkspaceChanges = (taskId: string): Promise<void> =>
+  invoke('undo_workspace_changes', { taskId })
 export interface WorkspaceReceipt {
+  command?: string | null
+  truncated?: boolean
   operation: string
   path: string
   ok: boolean
@@ -61,6 +70,7 @@ export interface ChatMessage {
   route?: string
   workspace?: boolean
   receipts?: WorkspaceReceipt[]
+  changes?: WorkspaceChanges
   targetWorkspace?: WorkspaceExecution
   outputDirectory?: string
   cleanupWarning?: string
@@ -87,6 +97,7 @@ export interface ChatRequest {
 }
 export type AgentEvent =
   | { event: 'workspace_ready'; data: import('./sandbox').SandboxInfo }
+  | { event: 'workspace_changes'; data: WorkspaceChanges }
   | { event: 'workspace_receipt'; data: WorkspaceReceipt }
   | { event: 'target_workspace_ready'; data: WorkspaceExecution }
   | { event: 'workspace_cleanup_failed'; data: { message: string } }

@@ -662,14 +662,9 @@ fn restrict_tree(
 /// Serialize same-volume ACL leases, including nested workspaces, across chats
 /// and app instances so overlapping permission changes cannot interfere.
 /// The mutex is outside the workspace, so a child cannot delete the lock file.
-struct WorkspaceLock(OwnedHandle);
+pub(super) struct WorkspaceLock(OwnedHandle);
 impl WorkspaceLock {
-    fn acquire(
-        root: &Path,
-        seconds: u64,
-        session_cancelled: &AtomicBool,
-        cancelled: &AtomicBool,
-    ) -> Result<Self, SandboxError> {
+    fn open(root: &Path) -> Result<OwnedHandle, SandboxError> {
         use sha2::Digest;
         let volume = root.components().next().ok_or_else(super::path_error)?;
         let digest = sha2::Sha256::digest(
@@ -680,7 +675,32 @@ impl WorkspaceLock {
                 .as_bytes(),
         );
         let name = wide(format!("Local\\TianWorkspace-{digest:x}"));
-        let mutex = handle(unsafe { CreateMutexW(null(), 0, name.as_ptr()) })?;
+        handle(unsafe { CreateMutexW(null(), 0, name.as_ptr()) })
+    }
+
+    pub(super) fn try_acquire(root: &Path) -> Result<Self, SandboxError> {
+        let mutex = Self::open(root)?;
+        match unsafe { WaitForSingleObject(mutex.as_raw_handle(), 0) } {
+            WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Self(mutex)),
+            WAIT_TIMEOUT => Err(Self::busy()),
+            _ => Err(failure("锁定共享工作区失败")),
+        }
+    }
+
+    fn busy() -> SandboxError {
+        SandboxError::new(
+            ErrorCode::WorkspaceBusy,
+            "工作区所在磁盘有其他 Agent 操作正在执行，请稍后重新读取再提交。",
+        )
+    }
+
+    fn acquire(
+        root: &Path,
+        seconds: u64,
+        session_cancelled: &AtomicBool,
+        cancelled: &AtomicBool,
+    ) -> Result<Self, SandboxError> {
+        let mutex = Self::open(root)?;
         let deadline = Instant::now() + Duration::from_secs(seconds);
         loop {
             let status = unsafe { WaitForSingleObject(mutex.as_raw_handle(), 20) };
@@ -694,10 +714,7 @@ impl WorkspaceLock {
                 return Err(SandboxError::new(ErrorCode::Execution, "命令已取消。"));
             }
             if Instant::now() >= deadline {
-                return Err(SandboxError::new(
-                    ErrorCode::WorkspaceBusy,
-                    "共享工作区正在执行其他命令。",
-                ));
+                return Err(Self::busy());
             }
         }
     }

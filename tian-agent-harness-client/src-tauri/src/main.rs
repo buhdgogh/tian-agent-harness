@@ -51,6 +51,7 @@ fn main() {
             persistence::delete_workbench_session,
             commands::agent::run_agent,
             commands::agent::cancel_agent,
+            commands::agent::undo_workspace_changes,
             commands::native::check_native_sandbox,
             commands::native::select_workspace,
             commands::native::get_active_sandbox,

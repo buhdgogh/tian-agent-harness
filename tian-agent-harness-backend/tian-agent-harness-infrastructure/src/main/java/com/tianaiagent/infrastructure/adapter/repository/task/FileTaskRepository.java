@@ -10,6 +10,9 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.StandardOpenOption;
+import java.nio.channels.FileChannel;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -45,9 +48,13 @@ public class FileTaskRepository implements TaskRepository {
             Path target = taskDir.resolve(task.getId() + ".json");
             Path temp = taskDir.resolve(task.getId() + ".json.tmp");
             objectMapper.writeValue(temp.toFile(), task);
+            try (var channel = FileChannel.open(temp, StandardOpenOption.WRITE)) {
+                channel.force(true);
+            }
             try {
                 Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-            } catch (IOException atomicMoveUnsupported) {
+            } catch (AtomicMoveNotSupportedException atomicMoveUnsupported) {
+                if (!task.getCheckpoints().isEmpty()) throw atomicMoveUnsupported;
                 Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
             }
         } catch (IOException e) {

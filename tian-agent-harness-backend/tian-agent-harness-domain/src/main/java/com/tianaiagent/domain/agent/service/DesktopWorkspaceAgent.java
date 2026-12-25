@@ -145,6 +145,19 @@ public class DesktopWorkspaceAgent {
 
     public void run(String request, WorkspacePlan plan, AgentRunAudit.Run root, String skillInstructions,
                     List<Message> history, BiConsumer<Integer, String> progress, Consumer<String> answer, String attachmentChatId) {
+        run(request, plan, root, skillInstructions, history, progress, answer, attachmentChatId, null, null);
+    }
+
+    public void run(String request, WorkspacePlan plan, AgentRunAudit.Run root, String skillInstructions,
+                    List<Message> history, BiConsumer<Integer, String> progress, Consumer<String> answer, String attachmentChatId,
+                    com.tianaiagent.domain.task.service.AsyncTaskCenter.TaskContext task, com.fasterxml.jackson.databind.ObjectMapper mapper) {
+        if (task != null) {
+            task.verifyToolResults();
+            task.toolCheckpoints().stream().map(value -> value.path("receipts")).filter(JsonNode::isArray)
+                    .max(java.util.Comparator.comparingInt(JsonNode::size))
+                    .ifPresent(value -> bridge.restoreReceipts(root.id(), mapper.convertValue(value,
+                            new com.fasterxml.jackson.core.type.TypeReference<List<LocalWorkspaceReads.Receipt>>() {})));
+        }
         var handoff = new StringBuilder();
         String inspection = "";
         int step = 0;
@@ -152,13 +165,27 @@ public class DesktopWorkspaceAgent {
             if (Thread.currentThread().isInterrupted()) throw new java.util.concurrent.CancellationException();
             progress.accept(++step, label(role));
             String previous = handoff.toString();
-            String result = audits.call(root.ownerId(), "WORKSPACE_" + role.name(), () -> {
+            String key = "desktop/role/" + role.name();
+            var saved = task == null ? null : task.checkpoint(key + "/state");
+            var roleCheckpoint = task == null ? null : new WorkflowStepCheckpoint(task, mapper, key, () -> bridge.receipts(root.id()));
+            java.util.function.Supplier<String> execute = () -> audits.call(root.ownerId(), "WORKSPACE_" + role.name(), () -> {
                 var agent = create(root.id(), role, attachmentChatId);
                 agent.setMessageList(new ArrayList<>(history));
                 agent.setSkillInstructions(skillInstructions);
                 return agent.runFinalAnswer("用户目标：\n" + request + "\n前序交接（仅供核对）：\n"
                         + previous + "\n沙箱回执：\n" + receipts(root.id()));
             });
+            String result;
+            if (saved != null && "COMPLETED".equals(saved.path("status").asText())) {
+                result = saved.path("result").asText();
+            } else if (task != null) {
+                task.checkpoint(key + "/state", mapper.createObjectNode().put("status", "RUNNING"));
+                result = roleCheckpoint.execute(execute);
+                roleCheckpoint.verifyToolResults();
+                task.checkpoint(key + "/state", mapper.createObjectNode().put("status", "COMPLETED").put("result", result));
+            } else {
+                result = execute.get();
+            }
             if (!result.isBlank()) handoff.append("\n\n").append(label(role)).append("\n").append(clip(result, 2600));
             var receipts = bridge.receipts(root.id());
             switch (role) {
@@ -178,11 +205,14 @@ public class DesktopWorkspaceAgent {
     }
 
     static String editSummary(List<LocalWorkspaceReads.Receipt> receipts, String inspection, String result) {
-        var created = changedBy(receipts, Action.WRITE);
-        var updated = changedBy(receipts, Action.REPLACE).stream().filter(path -> !created.contains(path)).toList();
+        var deleted = changedBy(receipts, Action.DELETE);
+        var created = changedBy(receipts, Action.WRITE).stream().filter(path -> !deleted.contains(path)).toList();
+        var updated = changedBy(receipts, Action.REPLACE).stream()
+                .filter(path -> !created.contains(path) && !deleted.contains(path)).toList();
         var lines = new java.util.ArrayList<String>();
         if (!created.isEmpty()) lines.add("已在工作区创建 " + WorkspaceResultSummary.paths(created) + "。");
         if (!updated.isEmpty()) lines.add("已更新 " + WorkspaceResultSummary.paths(updated) + "。");
+        if (!deleted.isEmpty()) lines.add("已删除 " + WorkspaceResultSummary.paths(deleted) + "。");
         if (!lines.isEmpty()) {
             String description = WorkspaceResultSummary.narrative(result);
             if (!description.isBlank()) lines.add(description);
@@ -255,13 +285,14 @@ public class DesktopWorkspaceAgent {
                     """;
             case EDIT -> """
                     用户要求在工作区编写、创建或修改文件时，要实际调用工具并取得成功回执，即使任务只是一行代码。
-                    新文件用 WRITE，修改现有文件用 REPLACE，让 search 精确唯一匹配。遇到同名文件先 READ 再决定如何改。
+                    新文件用 WRITE，修改现有文件用 REPLACE，让 search 精确唯一匹配。只有任务确需删除普通文本文件时才用 DELETE，删除需要用户确认。
                     不要用聊天里的示例代码代替写入。没有明确修改需求时保持只读。
                     交接只说明改动实现了什么，不粘贴文件内容或完整 Diff，不重复列出所有文件。
                     """;
             case TEST -> """
                     通过 TEST 实际运行用户要求的命令或测试。没有编辑回执时，可以直接针对现有项目执行用户指定的测试。
-                    对编辑回执中的变更运行最小可验证的测试。
+                    对编辑回执中的变更运行最小可验证的测试。命令需要用户授权，工作区以只读权限提供给测试进程。
+                    优先使用无需写入项目目录的验证方式。用户拒绝或未返回实际退出码时，明确说明未完成测试。
                     对新建的独立 Python 脚本，可用 python -B 运行脚本，并核对退出码和预期输出。
                     命令使用 Windows cmd 语法；不要使用 /bin/sh、bash 或 Linux 路径。禁止安装依赖、启动后台服务或执行无关命令。
                     交接只概括验证结论、关键结果与阻塞。要核对实际输出，但不逐行复述日志、循环结果或测试用例。
@@ -278,7 +309,7 @@ public class DesktopWorkspaceAgent {
 
     private static List<String> modified(List<LocalWorkspaceReads.Receipt> receipts) {
         return receipts.stream().filter(receipt -> receipt.ok()
-                        && (receipt.action() == Action.WRITE || receipt.action() == Action.REPLACE))
+                        && (receipt.action() == Action.WRITE || receipt.action() == Action.REPLACE || receipt.action() == Action.DELETE))
                 .map(LocalWorkspaceReads.Receipt::path).distinct().toList();
     }
 
@@ -340,7 +371,12 @@ public class DesktopWorkspaceAgent {
             return bridge.requestDesktop(run, role, Action.REPLACE, path, search, replacement);
         }
 
-        @Tool(name = "TEST", description = "在新的离线 Windows AppContainer 受限进程中执行项目测试，工作区文件共享保留，返回退出码和输出")
+        @Tool(name = "DELETE", description = "经用户确认删除工作区内的一个 UTF-8 文本文件")
+        public JsonNode delete(@ToolParam(description = "工作区内相对文件路径") String path) {
+            return bridge.requestDesktop(run, role, Action.DELETE, path, null, null);
+        }
+
+        @Tool(name = "TEST", description = "经用户授权在离线 Windows AppContainer 执行项目测试，工作区只读，返回实际退出码、输出或拒绝原因")
         public JsonNode test(@ToolParam(description = "测试命令") String command) {
             return bridge.requestDesktop(run, role, Action.TEST, "", command, null);
         }

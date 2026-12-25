@@ -6,6 +6,7 @@ import PageHeading from '../components/PageHeading.vue'
 import { useSessionStore } from '../stores/sessions'
 import { STANDALONE_WORKSPACE, useWorkspaceStore } from '../stores/workspace'
 
+defineProps<{ embedded?: boolean }>()
 const sessions = useSessionStore()
 const workspaces = useWorkspaceStore()
 let configuredUrl = ''
@@ -116,7 +117,7 @@ onMounted(load)
       <span v-else class="muted">会话库待连接</span>
     </section>
     <form class="panel form-stack" @submit.prevent="saveAccess">
-      <div class="row spread"><h2>访问配置</h2><RouterLink to="/health">查看实际服务状态</RouterLink></div>
+      <div class="row spread"><h2>访问配置</h2><RouterLink :to="embedded ? { query: { ...$route.query, settings: 'health' } } : '/health'">查看实际服务状态</RouterLink></div>
       <p class="muted">连接本机或远程 Java 服务，支持 HTTP/HTTPS。此设置保存在本机，重启后自动恢复。</p>
       <div class="form-grid">
         <label class="field">Java 服务地址<input v-model.trim="baseUrl" type="url" maxlength="2048" required placeholder="https://agent.example.com/api" /></label>

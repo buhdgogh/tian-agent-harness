@@ -6,9 +6,17 @@ import { errorText, getDiagnostics, type Diagnostic } from '../api/java'
 import PageHeading from '../components/PageHeading.vue'
 import ModelUsage from '../components/ModelUsage.vue'
 
+const props = defineProps<{
+  sessionLogs?: (api.ChatMessage & { title: string })[]
+  selectedLog?: string
+  busy?: boolean
+}>()
 const route = useRoute()
 const runs = ref<api.AgentRunSummary[]>([])
 const current = ref<api.AgentRun | null>(null)
+const sessionLogId = ref('')
+const localLog = computed(() => props.sessionLogs?.find(item => item.id === sessionLogId.value) ?? props.sessionLogs?.[0])
+const loadingSession = ref(false)
 const task = ref<api.TaskRecord | null>(null)
 const diagnostic = ref<Diagnostic[]>([])
 const error = ref('')
@@ -63,14 +71,48 @@ async function loadDesktop() {
   try { diagnostic.value = await getDiagnostics() }
   catch (failure) { localError.value = errorText(failure) }
 }
-function refresh() { return tab.value === 'desktop' ? loadDesktop() : loadJava() }
-watch([() => route.query, tab], refresh, { immediate: true })
+async function loadSession(entry = localLog.value) {
+  const request = ++selectedRequest
+  current.value = null
+  task.value = null
+  error.value = ''
+  eventKind.value = ''
+  loadingSession.value = Boolean(entry?.runId || entry?.taskId)
+  if (!entry) return
+
+  const results = await Promise.allSettled([
+    entry.runId ? api.getAgentRun(entry.runId) : Promise.resolve(null),
+    entry.taskId ? api.getTask(entry.taskId) : Promise.resolve(null),
+  ])
+  if (request !== selectedRequest) return
+  const [detail, associated] = results
+  if (detail.status === 'fulfilled') current.value = detail.value
+  if (associated.status === 'fulfilled') task.value = associated.value
+  const failure = results.find(result => result.status === 'rejected')
+  if (failure?.status === 'rejected') error.value = errorText(failure.reason)
+  loadingSession.value = false
+}
+function refresh() {
+  if (props.sessionLogs) return loadSession()
+  return tab.value === 'desktop' ? loadDesktop() : loadJava()
+}
+watch([() => route.query, tab], () => {
+  if (!props.sessionLogs) void refresh()
+}, { immediate: true })
+watch(() => props.selectedLog, id => { sessionLogId.value = id ?? '' }, { immediate: true })
+watch([() => localLog.value?.id, () => localLog.value?.runId, () => localLog.value?.taskId, () => props.busy], () => {
+  if (props.sessionLogs) void loadSession()
+}, { immediate: true })
 </script>
 
 <template>
-  <main class="page stack runs-page">
-    <PageHeading title="运行日志" detail="查看模型、工具、缓存、耗时和 Token 用量。"><button type="button" @click="refresh">刷新</button></PageHeading>
-    <div class="tabs" aria-label="日志来源">
+  <component :is="sessionLogs ? 'section' : 'main'" class="page stack runs-page" :class="{ 'session-runs': sessionLogs }" aria-label="运行日志">
+    <PageHeading v-if="!sessionLogs" title="运行日志" detail="查看模型、工具、缓存、耗时和 Token 用量。"><button type="button" @click="refresh">刷新</button></PageHeading>
+    <div v-if="sessionLogs" class="row spread">
+      <h2>会话运行记录</h2>
+      <button type="button" :disabled="loadingSession" @click="refresh">刷新</button>
+    </div>
+    <div v-else class="tabs" aria-label="日志来源">
       <button type="button" :aria-pressed="tab === 'java'" @click="tab = 'java'">Java 运行</button>
       <button type="button" :aria-pressed="tab === 'desktop'" @click="tab = 'desktop'">桌面诊断</button>
     </div>
@@ -96,21 +138,49 @@ watch([() => route.query, tab], refresh, { immediate: true })
         </table>
       </div>
     </section>
-    <div v-else class="split">
+    <div v-if="sessionLogs || tab === 'java'" class="split">
       <section class="panel stack" aria-label="运行列表" tabindex="0">
+        <template v-if="sessionLogs">
+          <button v-for="entry in sessionLogs" :key="entry.id" type="button" class="item-button"
+            :aria-pressed="entry.id === localLog?.id" @click="sessionLogId = entry.id">
+            <strong>{{ entry.title }}</strong>
+          </button>
+          <p v-if="!sessionLogs.length" class="empty">{{ busy ? '等待本轮生成运行记录…' : '当前会话暂无运行日志。' }}</p>
+        </template>
+        <template v-else>
         <p v-if="error" class="error" role="alert">{{ error }}</p><details v-if="task && !current" open><summary>{{ task.type }} · {{ task.status }}</summary><p>{{ api.taskText(task) }}</p></details><h2>{{ route.query.traceId ? 'Trace 调用链' : route.query.taskId ? '关联任务' : '最近运行' }}</h2>
         <RouterLink v-if="route.query.taskId || route.query.traceId" to="/agent-runs">查看全部运行</RouterLink>
         <button v-for="run in runs" :key="run.id" type="button" class="item-button" :aria-pressed="current?.id === run.id" @click="select(run.id)">
           <strong>{{ run.kind }}</strong> <span class="badge">{{ run.status }}</span><br /><small>{{ run.elapsedMs }} ms · {{ run.eventCount }} 条事件</small>
         </button>
         <p v-if="!runs.length" class="empty">暂无运行记录。</p>
+        </template>
+      </section>
+      <section v-if="sessionLogs && !current && localLog" class="panel stack" aria-label="本轮执行详情" tabindex="0">
+        <p v-if="loadingSession" class="muted" role="status">正在读取本轮日志…</p>
+        <p v-if="error" class="error" role="alert">{{ error }}</p>
+        <template v-if="task">
+          <h2>{{ task.type }} · {{ task.status }}</h2>
+          <p>{{ task.stage || task.error || api.taskText(task) }}</p>
+        </template>
+        <template v-if="localLog.steps?.length">
+          <h3>执行路径</h3>
+          <ol><li v-for="(step, index) in localLog.steps" :key="index">{{ step }}</li></ol>
+        </template>
+        <details v-for="(receipt, index) in localLog.receipts" :key="index">
+          <summary>{{ receipt.command || receipt.path || receipt.operation }} · {{ receipt.ok ? '成功' : '失败' }}</summary>
+          <p v-if="receipt.exitCode != null">退出码 {{ receipt.exitCode }}</p>
+          <pre v-if="receipt.stdout || receipt.stderr || receipt.error">{{ [receipt.stdout, receipt.stderr, receipt.error].filter(Boolean).join('\n') }}</pre>
+        </details>
+        <p v-if="!loadingSession && !error && !task && !localLog.steps?.length && !localLog.receipts?.length" class="empty">本轮暂无可展示的日志详情。</p>
       </section>
       <section v-if="current" class="panel stack" aria-label="运行详情" tabindex="0">
         <div class="row spread"><h2>{{ current.kind }}</h2><span class="badge">{{ current.status }}</span></div>
         <p class="muted">{{ new Date(current.startedAt).toLocaleString() }} · {{ current.elapsedMs }} ms</p>
         <p>输入 {{ current.inputTokens ?? tokens.input }} Token · 输出 {{ current.outputTokens ?? tokens.output }} Token · 总计 {{ current.totalTokens ?? (tokens.input + tokens.output) }} Token</p>
         <ModelUsage :usage="current" :busy="current.status === 'RUNNING'" />
-        <RouterLink v-if="current.traceId && !route.query.traceId" :to="{ path: '/agent-runs', query: { traceId: current.traceId, runId: current.id } }">查看 Trace 调用链</RouterLink>
+        <p v-if="sessionLogs && error" class="error" role="alert">{{ error }}</p>
+        <RouterLink v-if="!sessionLogs && current.traceId && !route.query.traceId" :to="{ path: '/agent-runs', query: { traceId: current.traceId, runId: current.id } }">查看 Trace 调用链</RouterLink>
         <p v-if="route.query.traceId" class="muted">Trace ID <code>{{ route.query.traceId }}</code> · 全链路 {{ traceTokens }} Token</p>
         <p>应用结果缓存命中 {{ hits }} 次 · 未命中 {{ misses }} 次</p>
         <details v-if="task"><summary>{{ task.type }} · {{ task.status }}</summary><p>{{ api.taskText(task) }}</p></details>
@@ -140,7 +210,7 @@ watch([() => route.query, tab], refresh, { immediate: true })
         <p v-else class="empty">当前筛选条件下没有事件。</p>
       </section>
     </div>
-  </main>
+  </component>
 </template>
 
 <style scoped>
@@ -149,6 +219,12 @@ watch([() => route.query, tab], refresh, { immediate: true })
   min-height: 0;
   grid-template-rows: auto auto minmax(0, 1fr);
   overflow: hidden;
+}
+.session-runs { grid-template-rows: auto minmax(0, 1fr); }
+.session-runs .split { grid-template-columns: minmax(150px, 1fr) minmax(0, 3fr); }
+@media (max-width: 700px) {
+  .session-runs .split { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .session-runs .split > :first-child { max-height: 26vh; }
 }
 .runs-page > .split {
   min-height: 0;

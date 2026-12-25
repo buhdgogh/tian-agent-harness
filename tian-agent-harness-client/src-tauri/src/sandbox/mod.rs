@@ -1,8 +1,10 @@
+pub(crate) mod changes;
 #[cfg(windows)]
 mod windows;
 pub(crate) mod workspace;
 
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fmt,
@@ -78,6 +80,7 @@ impl DefaultDirectory {
 struct ActiveSandbox {
     info: SandboxInfo,
     cancelled: Arc<AtomicBool>,
+    observed_files: HashMap<PathBuf, [u8; 32]>,
 }
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -124,6 +127,7 @@ enum ErrorCode {
     InvalidWorkspace,
     AlreadyRunning,
     WorkspaceBusy,
+    FileConflict,
     InvalidSandbox,
     InvalidCommand,
     AccessDenied,
@@ -148,6 +152,7 @@ impl SandboxError {
             ErrorCode::InvalidWorkspace => "invalid_workspace",
             ErrorCode::AlreadyRunning => "already_running",
             ErrorCode::WorkspaceBusy => "workspace_busy",
+            ErrorCode::FileConflict => "file_conflict",
             ErrorCode::InvalidSandbox => "invalid_sandbox",
             ErrorCode::InvalidCommand => "invalid_command",
             ErrorCode::AccessDenied => "workspace_access_denied",
@@ -158,6 +163,16 @@ impl SandboxError {
     pub fn invalid_workspace(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::InvalidWorkspace, message)
     }
+}
+
+pub(crate) enum TextEdit<'a> {
+    Create(&'a str),
+    Overwrite(&'a str),
+    Delete,
+    Replace {
+        search: &'a str,
+        replacement: &'a str,
+    },
 }
 impl fmt::Display for SandboxError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -376,6 +391,7 @@ impl Workspace {
         *slot = Some(ActiveSandbox {
             info: info.clone(),
             cancelled: Arc::new(AtomicBool::new(false)),
+            observed_files: HashMap::new(),
         });
         Ok(info)
     }
@@ -392,7 +408,7 @@ impl Workspace {
     #[cfg(test)]
     pub async fn stop(&self, id: &str) -> Result<(), SandboxError> {
         let mut slot = self.active.lock().await;
-        let item = active(&slot, id)?;
+        let item = active(&mut slot, id)?;
         item.cancelled.store(true, Ordering::Release);
         *slot = None;
         Ok(())
@@ -408,17 +424,52 @@ impl Workspace {
         *self.selected.lock().await = None;
         Ok(removed)
     }
-    pub async fn exec(&self, id: &str, command: String) -> Result<ExecResult, SandboxError> {
-        self.exec_with_timeout(id, &command, 20).await
+    pub(crate) async fn authorize(
+        &self,
+        app: &tauri::AppHandle,
+        id: &str,
+        operation: changes::Operation<'_>,
+    ) -> Result<(), SandboxError> {
+        let root = {
+            let mut slot = self.active.lock().await;
+            let item = active(&mut slot, id)?;
+            if let changes::Operation::Write(path) | changes::Operation::Delete(path) = &operation {
+                scoped_path(Path::new(&item.info.workspace_path), path, true)?;
+            }
+            item.info.workspace_path.clone()
+        };
+        changes::approve(app, self.access, &root, operation).await
     }
-    async fn exec_test(&self, id: &str, command: &str) -> Result<ExecResult, SandboxError> {
-        self.exec_with_timeout(id, command, 90).await
+
+    #[cfg(test)]
+    pub async fn exec(&self, id: &str, command: String) -> Result<ExecResult, SandboxError> {
+        self.exec_with_timeout(id, &command, 20, self.access.write)
+            .await
+    }
+    pub(crate) async fn exec_approved(
+        &self,
+        app: &tauri::AppHandle,
+        id: &str,
+        command: &str,
+        test: bool,
+    ) -> Result<ExecResult, SandboxError> {
+        if command.trim().is_empty() || command.len() > 16_384 || command.contains('\0') {
+            return Err(SandboxError::new(
+                ErrorCode::InvalidCommand,
+                "请输入不超过 16 KiB 的有效命令。",
+            ));
+        }
+        self.authorize(app, id, changes::Operation::Command(command))
+            .await?;
+        self.exec_with_timeout(id, command, if test { 90 } else { 20 }, false)
+            .await
     }
     async fn exec_with_timeout(
         &self,
         id: &str,
         command: &str,
         seconds: u64,
+        write: bool,
     ) -> Result<ExecResult, SandboxError> {
         if !self.access.commands {
             return Err(SandboxError::new(
@@ -432,9 +483,10 @@ impl Workspace {
                 "请输入不超过 16 KiB 的有效命令。",
             ));
         }
-        let item = {
-            let slot = self.active.lock().await;
-            active(&slot, id)?.clone()
+        let (workspace_path, session_cancelled) = {
+            let mut slot = self.active.lock().await;
+            let item = active(&mut slot, id)?;
+            (item.info.workspace_path.clone(), item.cancelled.clone())
         };
         let command = command.to_string();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -445,15 +497,14 @@ impl Workspace {
             }
         }
         let _cancel_guard = CancelOnDrop(cancelled.clone());
-        let write = self.access.write;
         #[cfg(windows)]
         return tauri::async_runtime::spawn_blocking(move || {
             windows::execute(
-                &item.info.workspace_path,
+                &workspace_path,
                 &command,
                 write,
                 seconds,
-                item.cancelled,
+                session_cancelled,
                 cancelled,
             )
         })
@@ -466,23 +517,16 @@ impl Workspace {
         ))
     }
     pub async fn read_file(&self, id: &str, requested: &str) -> Result<ExecResult, SandboxError> {
-        let slot = self.active.lock().await;
-        let item = active(&slot, id)?;
+        let mut slot = self.active.lock().await;
+        let item = active(&mut slot, id)?;
         let path = scoped_path(Path::new(&item.info.workspace_path), requested, false)?;
-        let mut bytes = Vec::new();
-        std::fs::File::open(path)
-            .map_err(io_error)?
-            .take(OUTPUT_LIMIT as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(io_error)?;
-        let truncated = bytes.len() > OUTPUT_LIMIT;
-        bytes.truncate(OUTPUT_LIMIT);
-        Ok(ExecResult {
-            stdout: String::from_utf8_lossy(&bytes).into_owned(),
-            stderr: String::new(),
-            exit_code: 0,
-            truncated,
-        })
+        let canonical = path.canonicalize().map_err(io_error)?;
+        let result = read_text(&path)?;
+        if !result.truncated {
+            item.observed_files
+                .insert(canonical, Sha256::digest(result.stdout.as_bytes()).into());
+        }
+        Ok(result)
     }
     fn require_write(&self) -> Result<(), SandboxError> {
         if self.access.write {
@@ -494,52 +538,134 @@ impl Workspace {
             ))
         }
     }
+    #[cfg(test)]
     pub async fn write_file(
         &self,
         id: &str,
         requested: &str,
         text: &str,
     ) -> Result<(), SandboxError> {
-        self.save_text(id, requested, text, false, None).await
+        self.edit_text(id, requested, TextEdit::Overwrite(text), None)
+            .await
     }
+    #[cfg(test)]
     async fn create_file(&self, id: &str, requested: &str, text: &str) -> Result<(), SandboxError> {
-        self.save_text(id, requested, text, true, None).await
+        self.edit_text(id, requested, TextEdit::Create(text), None)
+            .await
     }
-    async fn save_text(
+
+    pub(crate) async fn edit_approved(
+        &self,
+        app: &tauri::AppHandle,
+        journal: &changes::Journal,
+        id: &str,
+        requested: &str,
+        edit: TextEdit<'_>,
+    ) -> Result<(), SandboxError> {
+        let operation = if matches!(edit, TextEdit::Delete) {
+            changes::Operation::Delete(requested)
+        } else {
+            changes::Operation::Write(requested)
+        };
+        self.authorize(app, id, operation).await?;
+        self.edit_text(id, requested, edit, Some(journal)).await
+    }
+    async fn edit_text(
         &self,
         id: &str,
         requested: &str,
-        text: &str,
-        create_only: bool,
-        expected: Option<&str>,
+        edit: TextEdit<'_>,
+        journal: Option<&changes::Journal>,
     ) -> Result<(), SandboxError> {
         self.require_write()?;
+        let mut slot = self.active.lock().await;
+        let item = active(&mut slot, id)?;
+        let root = Path::new(&item.info.workspace_path);
+        // The same lock covers the Shell process and its ACL cleanup. No await while holding it.
+        #[cfg(windows)]
+        let _workspace_lock = windows::WorkspaceLock::try_acquire(root)?;
+        if workspace_path(root.to_path_buf())? != item.info.workspace_path {
+            return Err(path_error());
+        }
+        let create_only = matches!(edit, TextEdit::Create(_));
+        let path = scoped_path(
+            root,
+            requested,
+            !matches!(edit, TextEdit::Replace { .. } | TextEdit::Delete),
+        )?;
+        if path == root {
+            return Err(path_error());
+        }
+        if create_only && path.exists() {
+            return Err(SandboxError::new(
+                ErrorCode::FileConflict,
+                "同名文件已存在，请先读取现有文件。",
+            ));
+        }
+        let relative = requested.strip_prefix("/workspace/").unwrap_or(requested);
+        if matches!(edit, TextEdit::Delete) {
+            let journal = journal.ok_or_else(path_error)?;
+            return journal.edit(
+                &item.info.workspace_path,
+                relative,
+                &path,
+                None,
+                None,
+                || std::fs::remove_file(&path).map_err(io_error),
+            );
+        }
+        let mut observed_path = None;
+        let mut source_text = None;
+        let edited;
+        let text = match edit {
+            TextEdit::Create(text) | TextEdit::Overwrite(text) => text,
+            TextEdit::Delete => return Err(path_error()),
+            TextEdit::Replace {
+                search,
+                replacement,
+            } => {
+                let source = read_text(&path)?;
+                if source.truncated
+                    || source.stdout.contains(['\0', '\u{fffd}'])
+                    || search.is_empty()
+                {
+                    return Err(SandboxError::new(
+                        ErrorCode::InvalidCommand,
+                        "请输入有效原文，且文件必须是不超过 64 KiB 的 UTF-8 文本。",
+                    ));
+                }
+                let canonical = path.canonicalize().map_err(io_error)?;
+                let current: [u8; 32] = Sha256::digest(source.stdout.as_bytes()).into();
+                if item
+                    .observed_files
+                    .get(&canonical)
+                    .is_some_and(|observed| *observed != current)
+                {
+                    return Err(SandboxError::new(
+                        ErrorCode::FileConflict,
+                        "文件自本会话读取后已变化，请重新读取后再修改。",
+                    ));
+                }
+                if source.stdout.match_indices(search).take(2).count() != 1 {
+                    return Err(SandboxError::new(
+                        ErrorCode::FileConflict,
+                        "原文在当前文件中未能唯一匹配，请重新读取后再修改。",
+                    ));
+                }
+                observed_path = Some(canonical);
+                edited = source.stdout.replacen(search, replacement, 1);
+                source_text = Some(source.stdout);
+                &edited
+            }
+        };
         if text.len() > OUTPUT_LIMIT || text.contains('\0') {
             return Err(SandboxError::new(
                 ErrorCode::InvalidCommand,
                 "单次写入最多 64 KiB 的纯文本。",
             ));
         }
-        let slot = self.active.lock().await;
-        let item = active(&slot, id)?;
-        let root = Path::new(&item.info.workspace_path);
-        let path = scoped_path(root, requested, true)?;
-        if create_only && path.exists() {
-            return Err(SandboxError::new(
-                ErrorCode::InvalidPath,
-                "同名文件已存在。",
-            ));
-        }
-        if let Some(before) = expected {
-            if std::fs::read_to_string(&path).map_err(io_error)? != before {
-                return Err(SandboxError::new(
-                    ErrorCode::WorkspaceBusy,
-                    "文件已变化，请重新读取。",
-                ));
-            }
-        }
         let tmp = path.with_file_name(format!(".tian-write-{}", uuid::Uuid::new_v4().simple()));
-        let result = (|| {
+        let publish = || {
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -549,15 +675,43 @@ impl Workspace {
             file.sync_all().map_err(io_error)?;
             drop(file);
             if create_only {
-                std::fs::hard_link(&tmp, &path).map_err(io_error)?;
+                std::fs::hard_link(&tmp, &path).map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::AlreadyExists {
+                        SandboxError::new(
+                            ErrorCode::FileConflict,
+                            "同名文件已存在，请先读取现有文件。",
+                        )
+                    } else {
+                        io_error(error)
+                    }
+                })?;
             } else {
                 replace_file_atomic(&tmp, &path)?;
             }
             Ok(())
-        })();
+        };
+        let result = if let Some(journal) = journal {
+            journal.edit(
+                &item.info.workspace_path,
+                relative,
+                &path,
+                Some(text),
+                source_text.as_deref(),
+                publish,
+            )
+        } else {
+            publish()
+        };
         let _ = std::fs::remove_file(&tmp);
+        if result.is_ok() {
+            if let Some(canonical) = observed_path {
+                item.observed_files
+                    .insert(canonical, Sha256::digest(text.as_bytes()).into());
+            }
+        }
         result
     }
+    #[cfg(test)]
     async fn replace_file(
         &self,
         id: &str,
@@ -565,30 +719,20 @@ impl Workspace {
         search: &str,
         replacement: &str,
     ) -> Result<(), SandboxError> {
-        self.require_write()?;
-        let source = self.read_file(id, requested).await?;
-        if source.truncated
-            || source.stdout.contains(['\0', '\u{fffd}'])
-            || search.is_empty()
-            || source.stdout.match_indices(search).take(2).count() != 1
-        {
-            return Err(SandboxError::new(
-                ErrorCode::InvalidCommand,
-                "原文必须在不超过 64 KiB 的 UTF-8 文件中精确且唯一匹配。",
-            ));
-        }
-        self.save_text(
+        self.edit_text(
             id,
             requested,
-            &source.stdout.replacen(search, replacement, 1),
-            false,
-            Some(&source.stdout),
+            TextEdit::Replace {
+                search,
+                replacement,
+            },
+            None,
         )
         .await
     }
     pub async fn list(&self, id: &str, requested: &str) -> Result<Vec<FileEntry>, SandboxError> {
-        let slot = self.active.lock().await;
-        let item = active(&slot, id)?;
+        let mut slot = self.active.lock().await;
+        let item = active(&mut slot, id)?;
         let root = Path::new(&item.info.workspace_path);
         let directory = scoped_path(root, requested, false)?;
         let mut entries = Vec::new();
@@ -626,11 +770,28 @@ impl Workspace {
         Ok(entries)
     }
 }
+
+fn read_text(path: &Path) -> Result<ExecResult, SandboxError> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .map_err(io_error)?
+        .take(OUTPUT_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io_error)?;
+    let truncated = bytes.len() > OUTPUT_LIMIT;
+    bytes.truncate(OUTPUT_LIMIT);
+    Ok(ExecResult {
+        stdout: String::from_utf8_lossy(&bytes).into_owned(),
+        stderr: String::new(),
+        exit_code: 0,
+        truncated,
+    })
+}
 fn active<'a>(
-    slot: &'a Option<ActiveSandbox>,
+    slot: &'a mut Option<ActiveSandbox>,
     id: &str,
-) -> Result<&'a ActiveSandbox, SandboxError> {
-    slot.as_ref()
+) -> Result<&'a mut ActiveSandbox, SandboxError> {
+    slot.as_mut()
         .filter(|s| s.info.id == id && !s.cancelled.load(Ordering::Acquire))
         .ok_or_else(|| {
             SandboxError::new(
@@ -641,7 +802,12 @@ fn active<'a>(
 }
 pub(crate) fn workspace_path(path: PathBuf) -> Result<String, SandboxError> {
     let path = path.canonicalize().map_err(io_error)?;
-    if !path.is_dir() || path.parent().is_none() {
+    if !path.is_dir()
+        || path.parent().is_none()
+        || path
+            .components()
+            .any(|part| part.as_os_str().eq_ignore_ascii_case(".tian-changes"))
+    {
         return Err(SandboxError::invalid_workspace(
             "请选择本地子目录作为工作区。",
         ));

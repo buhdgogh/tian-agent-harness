@@ -19,7 +19,7 @@ import java.util.function.Consumer;
 public class LocalWorkspaceReads {
     public static final String LIST_TOOL = "listWorkspaceFiles";
     public static final String READ_TOOL = "readWorkspaceFile";
-    static final int DESKTOP_TEST_REPLY_SECONDS = 100;
+    static final int DESKTOP_TEST_REPLY_SECONDS = 155;
 
     private final ConcurrentHashMap<String, Session> sessions = new ConcurrentHashMap<>();
 
@@ -93,15 +93,21 @@ public class LocalWorkspaceReads {
         return exchange(runId, new Request(UUID.randomUUID().toString(), action, relative, 0, role, text, replacement));
     }
 
-    public void prepareDesktop(String runId) {
+    public JsonNode prepareDesktop(String runId) {
         var reply = exchange(runId, new Request(UUID.randomUUID().toString(), Action.PREPARE, "", 0,
                 Role.INSPECT, null, null));
         if (!reply.path("ok").asBoolean()) throw new IllegalStateException("桌面沙箱启动失败");
+        return reply;
     }
 
     public List<Receipt> receipts(String runId) {
         Session session = sessions.get(runId);
         return session == null ? List.of() : List.copyOf(session.receipts);
+    }
+
+    void restoreReceipts(String runId, List<Receipt> receipts) {
+        var session = sessions.get(runId);
+        if (session != null) session.receipts.addAll(receipts);
     }
 
     private JsonNode exchange(String runId, Request request) {
@@ -116,6 +122,7 @@ public class LocalWorkspaceReads {
             int timeout = switch (request.action) {
                 case PREPARE -> 150;
                 case TEST -> DESKTOP_TEST_REPLY_SECONDS;
+                case WRITE, REPLACE, DELETE -> 60;
                 default -> desktop ? 25 : 15;
             };
             JsonNode reply = result.get(timeout, TimeUnit.SECONDS);
@@ -154,13 +161,13 @@ public class LocalWorkspaceReads {
         return false;
     }
 
-    public enum Action { PREPARE, LIST, READ, WRITE, REPLACE, TEST }
+    public enum Action { PREPARE, LIST, READ, WRITE, REPLACE, DELETE, TEST }
 
     public enum Role {
         INSPECT, EDIT, TEST, REVIEW;
         public boolean allows(Action action) {
             return action == Action.LIST || action == Action.READ
-                    || this == EDIT && (action == Action.WRITE || action == Action.REPLACE)
+                    || this == EDIT && (action == Action.WRITE || action == Action.REPLACE || action == Action.DELETE)
                     || this == TEST && action == Action.TEST;
         }
     }

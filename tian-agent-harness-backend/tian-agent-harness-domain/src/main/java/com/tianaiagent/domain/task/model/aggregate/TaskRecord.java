@@ -23,6 +23,7 @@ public class TaskRecord {
     private String createdAt;
     private String startedAt;
     private String finishedAt;
+    private Map<String, com.fasterxml.jackson.databind.JsonNode> checkpoints = new LinkedHashMap<>();
 
     public TaskRecord() {}
 
@@ -58,6 +59,13 @@ public class TaskRecord {
         if (status != TaskStatus.PENDING) return false;
         status = TaskStatus.RUNNING;
         startedAt = time;
+        return true;
+    }
+
+    public boolean requeueAfterRestart() {
+        if (!active()) return false;
+        status = TaskStatus.PENDING;
+        stage = "等待从检查点恢复";
         return true;
     }
 
@@ -123,4 +131,8 @@ public class TaskRecord {
     public void setStartedAt(String startedAt) { this.startedAt = startedAt; }
     public String getFinishedAt() { return finishedAt; }
     public void setFinishedAt(String finishedAt) { this.finishedAt = finishedAt; }
+    public Map<String, com.fasterxml.jackson.databind.JsonNode> getCheckpoints() { return checkpoints; }
+    public void setCheckpoints(Map<String, com.fasterxml.jackson.databind.JsonNode> checkpoints) {
+        this.checkpoints = checkpoints == null ? new LinkedHashMap<>() : new LinkedHashMap<>(checkpoints);
+    }
 }

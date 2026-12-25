@@ -9,6 +9,7 @@ import { useWorkspaceStore } from '../stores/workspace'
 import MarkdownMessage from '../components/MarkdownMessage.vue'
 import ModelUsage from '../components/ModelUsage.vue'
 import SessionAttachments from '../components/SessionAttachments.vue'
+import RunsView from './RunsView.vue'
 import { conversationContext } from '../utils/conversationContext'
 
 const props = defineProps<{ knowledgeOnly?: boolean }>()
@@ -27,6 +28,24 @@ const composer = ref<HTMLTextAreaElement>()
 const messageList = ref<HTMLDivElement>()
 const draft = ref('')
 const notice = ref('')
+const undoing = ref('')
+async function undoChanges(item: api.ChatMessage) {
+  const changes = item.changes
+  if (!changes || changes.undone || undoing.value || busy.value) return
+  const id = chatId.value
+  undoing.value = changes.id
+  notice.value = ''
+  try {
+    await api.undoWorkspaceChanges(changes.id)
+    changes.undone = true
+    workspace.at(id).revision++
+    await sessions.save(id)
+  } catch (error) {
+    notice.value = errorText(error)
+  } finally {
+    undoing.value = ''
+  }
+}
 const attachments = ref<InstanceType<typeof SessionAttachments>>()
 const javaNotice = ref('')
 const loadingJava = ref(false)
@@ -44,7 +63,7 @@ let autoSelectHistory = true
 const targetDialog = ref<{ workspaceId: string; write: boolean; commands: boolean; inferred: string } | null>(null)
 const workspaceToolLabels: Record<string, string> = {
   workspace_list: '浏览目录', workspace_read: '读取文件', workspace_write: '创建文件',
-  workspace_replace: '修改文件', workspace_test: '运行测试',
+  workspace_replace: '修改文件', workspace_delete: '删除文件', workspace_test: '运行测试',
 }
 
 const visibleSessions = computed(() => sessions.sessions.filter(item => Boolean(item.knowledgeOnly) === Boolean(props.knowledgeOnly)))
@@ -65,6 +84,30 @@ const sessionGroups = computed(() => {
 const workspaceActionsDisabled = computed(() => creatingWorkspaceChat.value || location.value.pending === 'choose' || !sessions.canSave())
 const currentSession = computed(() => visibleSessions.value.find(item => item.id === chatId.value))
 const messages = computed(() => currentSession.value ? sessions.messages(chatId.value) : [])
+const conversationTab = ref<'chat' | 'runs'>('chat')
+const selectedLog = ref('')
+const sessionLogs = computed(() => messages.value.flatMap((message, index, thread) => {
+  if (message.role !== 'assistant' || !(message.runId || message.taskId || message.steps?.length || message.receipts?.length)) return []
+  const previous = thread[index - 1]
+  const title = previous?.role === 'user' ? previous.content.trim().slice(0, 90) : ''
+  return [{ ...message, title: title || '运行记录' }]
+}).reverse())
+
+function showLogs(id = '') {
+  selectedLog.value = id
+  conversationTab.value = 'runs'
+}
+function showChat() {
+  conversationTab.value = 'chat'
+  void nextTick(() => {
+    resizeComposer()
+    if (messageList.value) messageList.value.scrollTop = messageList.value.scrollHeight
+  })
+}
+watch(chatId, () => {
+  conversationTab.value = 'chat'
+  selectedLog.value = ''
+})
 const selectedSpace = computed(() => spaces.value.find(item => item.id === spaceId.value))
 const scopeName = computed(() => selectedSpace.value?.name || '已选知识库')
 const location = computed(() => workspace.at(chatId.value))
@@ -407,6 +450,10 @@ async function send(target?: api.WorkspaceTargetRequest) {
           break
         case 'target_workspace_ready': output.targetWorkspace = data; output.workspace = true; break
         case 'workspace_cleanup_failed': output.cleanupWarning = data.message; break
+        case 'workspace_changes':
+          output.changes = data
+          input.localOnly = output.localOnly = true
+          break
         case 'workspace_receipt': {
           output.workspace = true
           const receipts = output.receipts ??= []
@@ -502,7 +549,7 @@ watch(visibleSessions, items => {
 
 <template>
   <main class="agent-page">
-    <aside class="session-rail" aria-label="会话列表">
+    <Teleport to="#desktop-session-actions">
       <div class="session-actions">
         <button class="session-action" type="button" :disabled="location.pending === 'choose'" @click="newChat">
           <span aria-hidden="true">＋</span> 新建对话
@@ -511,48 +558,61 @@ watch(visibleSessions, items => {
           <span class="folder-icon" aria-hidden="true"></span> 添加工作区
         </button>
       </div>
-      <div class="row spread session-heading">
-        <h2>会话</h2>
-        <button class="session-refresh" type="button" :disabled="loadingJava || sessions.syncing" @click="refreshJava">
-          {{ sessions.syncing ? '同步中…' : '同步历史' }}
-        </button>
-      </div>
-      <p v-if="!visibleSessions.length" class="muted">暂无会话</p>
-      <div v-else class="session-list">
-        <section v-for="[key, group] in sessionGroups" :key="key" class="session-group" :aria-label="group.label">
-          <div class="session-group-header">
-            <button type="button" class="session-group-toggle" :aria-expanded="!collapsedGroups.has(key)"
-              :title="group.path || group.label" @click="toggleGroup(key)">
-              <span class="group-chevron" aria-hidden="true"></span>
-              <span v-if="group.path" class="folder-icon" aria-hidden="true"></span>
-              <span class="truncate">{{ group.label }}</span>
-            </button>
-            <button v-if="group.path" type="button" class="group-add" :disabled="workspaceActionsDisabled"
-              :aria-label="'在 ' + group.label + ' 新建对话'" title="在此工作区新建对话" @click="createWorkspaceChat(group.sessions[0])">＋</button>
-          </div>
-          <div v-if="!collapsedGroups.has(key)" class="session-group-items">
-            <button v-for="session in group.sessions" :key="session.id" type="button" class="item-button session-item"
-              :aria-pressed="session.id === chatId" :disabled="location.pending === 'choose'" :title="session.title" @click="select(session)">
-              <span class="truncate">{{ session.title }}</span>
-              <span v-if="sessions.runs.has(session.id)" class="badge">运行中</span>
-              <span v-else-if="session.sharedChatId" class="badge">共享</span>
-            </button>
-          </div>
-        </section>
-      </div>
-      <button v-if="currentSession" type="button" class="danger session-delete" :disabled="busy || loadingHistory || !!location.pending" @click="removeSession">删除当前会话</button>
-    </aside>
-    <section class="conversation" :class="{ 'is-start': !messages.length }" aria-label="当前会话">
+    </Teleport>
+    <Teleport to="#desktop-session-list">
+      <section class="session-rail" aria-label="会话列表">
+        <div class="row spread session-heading">
+          <h2>会话</h2>
+          <button class="session-refresh" type="button" :disabled="loadingJava || sessions.syncing" @click="refreshJava">
+            {{ sessions.syncing ? '同步中…' : '同步历史' }}
+          </button>
+        </div>
+        <p v-if="!visibleSessions.length" class="muted">暂无会话</p>
+        <div v-else class="session-list">
+          <section v-for="[key, group] in sessionGroups" :key="key" class="session-group" :aria-label="group.label">
+            <div class="session-group-header">
+              <button type="button" class="session-group-toggle" :aria-expanded="!collapsedGroups.has(key)"
+                :title="group.path || group.label" @click="toggleGroup(key)">
+                <span class="group-chevron" aria-hidden="true"></span>
+                <span v-if="group.path" class="folder-icon" aria-hidden="true"></span>
+                <span class="truncate">{{ group.label }}</span>
+              </button>
+              <button v-if="group.path" type="button" class="group-add" :disabled="workspaceActionsDisabled"
+                :aria-label="'在 ' + group.label + ' 新建对话'" title="在此工作区新建对话" @click="createWorkspaceChat(group.sessions[0])">＋</button>
+            </div>
+            <div v-if="!collapsedGroups.has(key)" class="session-group-items">
+              <button v-for="session in group.sessions" :key="session.id" type="button" class="item-button session-item"
+                :aria-pressed="session.id === chatId" :disabled="location.pending === 'choose'" :title="session.title" @click="select(session)">
+                <span class="truncate">{{ session.title }}</span>
+                <span v-if="sessions.runs.has(session.id)" class="badge">运行中</span>
+                <span v-else-if="session.sharedChatId" class="badge">共享</span>
+              </button>
+            </div>
+          </section>
+        </div>
+        <button v-if="currentSession" type="button" class="danger session-delete" :disabled="busy || loadingHistory || !!location.pending" @click="removeSession">删除当前会话</button>
+      </section>
+    </Teleport>
+    <header v-if="currentSession || messages.length" class="conversation-heading">
+      <h1 class="truncate" :title="currentSession?.title">{{ currentSession?.title || '当前对话' }}</h1>
+      <nav class="conversation-tabs" aria-label="当前会话视图">
+        <button type="button" :aria-pressed="conversationTab === 'chat'" @click="showChat">对话</button>
+        <button type="button" :aria-pressed="conversationTab === 'runs'" @click="showLogs()">运行日志</button>
+      </nav>
+    </header>
+    <RunsView v-if="conversationTab === 'runs'" :key="chatId"
+      :session-logs="sessionLogs" :selected-log="selectedLog" :busy="busy" />
+    <section v-show="conversationTab === 'chat'" class="conversation" :class="{ 'is-start': !messages.length }" aria-label="当前会话">
       <div v-if="javaNotice" class="java-notice row spread" role="status">
         <span>{{ javaNotice }}</span>
-        <button type="button" :disabled="loadingJava" @click="refreshJava">重新连接 Java</button>
+        <button type="button" :disabled="loadingJava" @click="refreshJava">重新连接服务</button>
       </div>
       <p v-if="sessions.historyError" class="muted" role="status">共享历史暂不可用，已保存的对话仍可查看。{{ sessions.historyError }}</p>
       <p v-if="loadingHistory" class="muted" role="status">正在同步会话历史…</p>
       <header v-if="!messages.length" class="agent-welcome">
-        <h1>{{ knowledgeOnly ? '知识库问答' : '想让 Agent 做什么？' }}</h1>
+        <h1>{{ knowledgeOnly ? '向知识库提问' : '今天想完成什么？' }}</h1>
       </header>
-      <div v-else ref="messageList" class="messages" aria-label="对话消息">
+      <div v-if="messages.length" ref="messageList" class="messages" aria-label="对话消息">
         <article v-for="item in messages" :key="item.id" class="bubble stack" :data-role="item.role">
           <div class="row"><strong>{{ item.role === 'user' ? '你' : 'Agent' }}</strong><span v-if="item.route" class="badge">{{ item.route }}</span>
             <span v-if="item.outcome" class="badge outcome-badge" :data-outcome="item.outcome">{{ outcomeLabel(item) }}</span>
@@ -565,20 +625,32 @@ watch(visibleSessions, items => {
             · {{ item.targetWorkspace.commands ? '允许命令' : '禁止命令' }}
           </p>
           <p v-if="item.cleanupWarning" class="error" role="alert">{{ item.cleanupWarning }}</p>
-          <RouterLink v-if="item.taskId" :to="{ path: '/agent-runs', query: { taskId: item.taskId } }">查看关联任务</RouterLink>
-          <RouterLink v-else-if="item.runId" :to="{ path: '/agent-runs', query: { runId: item.runId } }">查看本次运行</RouterLink>
+          <button v-if="item.taskId || item.runId" type="button" class="message-run-link" @click="showLogs(item.id)">查看本次运行</button>
           <p v-if="busy && item === messages.at(-1)" class="row muted" role="status"><span class="spinner" aria-hidden="true"></span>{{ phase }}</p>
           <details v-if="item.steps?.length" :open="busy && item === messages.at(-1) && !item.workspace">
             <summary>执行路径</summary>
             <ol><li v-for="(step, index) in item.steps" :key="index">{{ step }}</li></ol>
           </details>
-          <details v-if="item.receipts?.length">
-            <summary>查看执行详情（{{ item.receipts.length }}）</summary>
+          <section v-if="item.changes?.files.length" class="task-changes">
+            <div class="row">
+              <strong>本次文件改动（{{ item.changes.files.length }}）</strong>
+              <span v-if="item.changes.undone" role="status">已撤销</span>
+              <button v-else type="button" :disabled="busy || !!undoing" @click="undoChanges(item)">撤销本次改动</button>
+            </div>
+            <details v-for="file in item.changes.files" :key="file.path">
+              <summary>{{ file.kind === 'added' ? '新增' : file.kind === 'deleted' ? '删除' : '修改' }} <code>{{ file.path }}</code></summary>
+              <pre class="task-diff">{{ file.diff }}</pre>
+            </details>
+          </section>
+          <details v-if="item.receipts?.length" :open="item.receipts.some(receipt => !!receipt.command)">
+            <summary>{{ item.receipts.some(receipt => !!receipt.command) ? "测试结果与执行详情" : "查看执行详情" }}（{{ item.receipts.length }}）</summary>
             <ul class="receipt-list">
               <li v-for="(receipt, index) in item.receipts" :key="index">
                 <span>{{ workspaceToolLabels[receipt.operation] || receipt.operation }}</span>
                 <code v-if="receipt.path">{{ receipt.path }}</code>
                 <small>{{ receipt.ok ? '成功' : '失败' }}<template v-if="receipt.exitCode !== null"> · 退出码 {{ receipt.exitCode }}</template></small>
+                <code v-if="receipt.command">{{ receipt.command }}</code>
+                <small v-if="receipt.truncated">输出已截断</small>
                 <pre v-if="receipt.stdout || receipt.stderr || receipt.error">{{ [receipt.stdout, receipt.stderr, receipt.error].filter(Boolean).join('\n') }}</pre>
               </li>
             </ul>
@@ -601,9 +673,27 @@ watch(visibleSessions, items => {
         </article>
       </div>
       <div class="composer-area">
+        <div v-if="!knowledgeOnly || currentSession?.spaceId || (!messages.length && spaces.length)"
+          class="composer-context" aria-label="会话范围">
+          <template v-if="!knowledgeOnly">
+            <span v-if="workspaceLabel" class="composer-chip" :title="workspaceLabel">
+              <span class="folder-icon" aria-hidden="true"></span><span class="truncate">{{ workspaceName }}</span>
+            </span>
+            <button v-if="!workspaceLabel && !location.sandbox" type="button" class="composer-chip"
+              :disabled="busy || !!location.pending || !sessions.canSave()" @click="chooseWorkspace">
+              {{ location.pending === 'choose' ? '选择中…' : '选择工作区' }}
+            </button>
+            <button v-if="workspaceLabel" type="button" class="composer-chip" :disabled="busy || !!location.pending"
+              @click="requestTarget">本轮授权其他目录</button>
+          </template>
+          <select v-if="!messages.length && (knowledgeOnly || spaces.length)" v-model="spaceId" class="composer-chip"
+            aria-label="选择知识库" :disabled="busy || !spaces.length">
+            <option value="" :disabled="knowledgeOnly">{{ knowledgeOnly ? '选择知识库' : '不使用知识库' }}</option>
+            <option v-for="space in spaces" :key="space.id" :value="space.id">{{ space.name }}</option>
+          </select>
+          <span v-else-if="currentSession?.spaceId" class="composer-chip truncate" :title="scopeName">{{ scopeName }}</span>
+        </div>
         <form class="agent-composer" @submit.prevent="targetDialog ? undefined : send()">
-          <SessionAttachments ref="attachments" :chat-id="currentSession?.sharedChatId || chatId" :space-id="spaceId"
-            :ensure-chat-id="ensureAttachmentSession" :disabled="busy || loadingHistory || !sessions.canSave()" @uploaded="attachmentUploaded" />
           <div v-if="matchingPrompts.length" class="prompt-picker row" aria-label="可插入的 Prompt">
             <button v-for="prompt in matchingPrompts" :key="prompt.id" type="button" @click="insertPrompt(prompt)">{{ prompt.name }}</button>
           </div>
@@ -633,27 +723,8 @@ watch(visibleSessions, items => {
           <ModelUsage v-if="busy || messages.at(-1)?.usage" :usage="messages.at(-1)?.usage" :busy="busy" />
           <div class="composer-bar">
             <div class="composer-options" aria-label="会话选项">
-              <template v-if="!knowledgeOnly">
-                <span v-if="workspaceLabel" class="composer-chip" :title="workspaceLabel">
-                  ▱ <span class="truncate">{{ workspaceName }}</span>
-                </span>
-                <button v-if="!workspaceLabel && !location.sandbox" type="button" class="composer-chip"
-                  :disabled="busy || !!location.pending || !sessions.canSave()" @click="chooseWorkspace">
-                  {{ location.pending === 'choose' ? '选择中…' : '选择工作区' }}
-                </button>
-                <button v-if="workspaceLabel" type="button" class="composer-chip" :disabled="busy || !!location.pending"
-                  @click="requestTarget">本轮授权其他目录</button>
-              </template>
-              <select v-model="modelId" class="composer-chip model-select" aria-label="切换模型" :disabled="busy">
-                <option value="">模型 · 自动选择</option>
-                <option v-for="model in models" :key="model.id" :value="model.id">{{ model.label }}</option>
-              </select>
-              <select v-if="!messages.length && (knowledgeOnly || spaces.length)" v-model="spaceId" class="composer-chip"
-                aria-label="选择知识库" :disabled="busy || !spaces.length">
-                <option value="" :disabled="knowledgeOnly">{{ knowledgeOnly ? '选择知识库' : '不使用知识库' }}</option>
-                <option v-for="space in spaces" :key="space.id" :value="space.id">{{ space.name }}</option>
-              </select>
-              <span v-else-if="currentSession?.spaceId" class="composer-chip truncate" :title="scopeName">{{ scopeName }}</span>
+              <SessionAttachments ref="attachments" :chat-id="currentSession?.sharedChatId || chatId" :space-id="spaceId"
+                :ensure-chat-id="ensureAttachmentSession" :disabled="busy || loadingHistory || !sessions.canSave()" @uploaded="attachmentUploaded" />
               <details v-if="skills.length" class="composer-skills">
                 <summary class="composer-chip">Skills{{ skillIds.length ? ' · ' + skillIds.length : '' }}</summary>
                 <div class="skills-panel stack">
@@ -664,10 +735,16 @@ watch(visibleSessions, items => {
                 </div>
               </details>
             </div>
-            <button v-if="busy && !localBusy" class="send-action" type="button" @click="stopAnswer()">停止等待</button>
-            <button v-else-if="busy" class="send-action" type="button" disabled>沙箱执行中</button>
-            <button v-else type="submit" class="send-action primary" :disabled="attachments?.pending || loadingHistory || !!targetDialog || !draft.trim() || (knowledgeOnly ? !selectedSpace : !!location.pending)"
-              aria-label="发送" title="发送（Enter），Shift + Enter 换行">↑</button>
+            <div class="composer-submit">
+              <select v-model="modelId" class="composer-chip model-select" aria-label="切换模型" :disabled="busy">
+                <option value="">模型 · 自动选择</option>
+                <option v-for="model in models" :key="model.id" :value="model.id">{{ model.label }}</option>
+              </select>
+              <button v-if="busy && !localBusy" class="send-action" type="button" @click="stopAnswer()">停止等待</button>
+              <button v-else-if="busy" class="send-action" type="button" disabled>沙箱执行中</button>
+              <button v-else type="submit" class="send-action primary" :disabled="attachments?.pending || loadingHistory || !!targetDialog || !draft.trim() || (knowledgeOnly ? !selectedSpace : !!location.pending)"
+                aria-label="发送" title="发送（Enter），Shift + Enter 换行">↑</button>
+            </div>
           </div>
           <div v-if="!knowledgeOnly && (workspaceLabel || location.sandbox)" class="workspace-preview row">
             <span class="truncate" :title="workspaceLabel || location.sandbox?.workspacePath">
@@ -694,8 +771,8 @@ watch(visibleSessions, items => {
 .target-permission { padding: .75rem; border-block: 1px solid var(--line, #ddd); }
 .target-permission select { max-width: 100%; }
 .target-path { overflow-wrap: anywhere; }
-.agent-page { display: grid; grid-template-columns: clamp(166px, 22vw, 234px) minmax(0, 1fr); height: 100%; min-height: 0; }
-.session-rail { display: flex; flex-direction: column; gap: .65rem; min-width: 0; min-height: 0; padding: .8rem .65rem; border-right: 1px solid var(--line); background: #f5f8f7; }
+.agent-page { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.session-rail { display: flex; flex: 1; flex-direction: column; gap: .45rem; min-width: 0; min-height: 0; padding-top: .45rem; }
 .session-actions { display: grid; gap: .2rem; }
 .session-action, .session-group-toggle, .session-refresh, .group-add {
   display: flex; align-items: center; gap: .45rem; min-width: 0; padding: .4rem .45rem;
@@ -703,6 +780,19 @@ watch(visibleSessions, items => {
 }
 .session-action:hover, .session-group-toggle:hover, .session-refresh:hover, .group-add:hover { background: #e8efed; }
 .session-action { font-weight: 600; }
+.session-action:first-child { justify-content: center; padding: .6rem; border: 1px solid #d6dfdf; border-radius: .65rem; background: white; }
+.conversation-heading { flex: none; min-width: 0; padding: .85rem clamp(.8rem, 3vw, 2rem) 0; border-bottom: 1px solid var(--line); }
+.conversation-heading h1 { font-size: 1.08rem; font-weight: 650; }
+.conversation-tabs { display: flex; gap: 1rem; padding-top: .35rem; }
+.conversation-tabs button { border: 0; border-radius: 0; border-bottom: 2px solid transparent; padding: .45rem .15rem; background: transparent; color: var(--muted); }
+.conversation-tabs button[aria-pressed="true"] { color: var(--brand); border-bottom-color: var(--brand); }
+.message-run-link { justify-self: start; color: var(--brand); }
+.agent-page > :deep(.session-runs) { flex: 1; min-height: 0; width: 100%; }
+.composer-context, .composer-submit { display: flex; align-items: center; flex-wrap: wrap; gap: .4rem; }
+.composer-context { padding: 0 .25rem .5rem; }
+.composer-context .composer-chip { max-width: min(100%, 20rem); background: transparent; }
+.composer-submit { justify-content: flex-end; margin-left: auto; }
+.composer-submit .send-action.primary { border-radius: 50%; min-width: 2.5rem; min-height: 2.5rem; }
 .session-heading { gap: .25rem; padding-inline: .35rem; }
 .session-heading h2, .session-refresh { font-size: .78rem; color: var(--muted); }
 .session-list { display: grid; align-content: start; gap: .45rem; min-height: 0; overflow: auto; }
@@ -718,22 +808,22 @@ watch(visibleSessions, items => {
 .session-item { display: flex; align-items: center; justify-content: space-between; gap: .35rem; min-width: 0; padding: .36rem .45rem; border-color: transparent; background: transparent; font-size: .84rem; }
 .session-item .badge { flex: none; }
 .session-delete { margin-top: auto; }
-.conversation { display: flex; flex-direction: column; min-width: 0; min-height: 0; padding: 0 clamp(.75rem, 3vw, 2rem); }
+.conversation { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; padding: 0 clamp(.75rem, 3vw, 2rem); }
 .conversation.is-start { overflow: auto; }
-.java-notice { align-self: center; width: min(100%, 920px); padding: .45rem 0; color: var(--muted); font-size: .85rem; }
+.java-notice { align-self: center; width: min(100%, 1040px); padding: .45rem 0; color: var(--muted); font-size: .85rem; }
 .agent-welcome { padding: 1.5rem 0 1.1rem; margin-top: auto; text-align: center; }
 .agent-welcome h1 { font-size: clamp(1.35rem, 3.5vw, 2.1rem); letter-spacing: -.025em; }
-.messages { display: grid; gap: .85rem; flex: 1; width: min(100%, 920px); margin-inline: auto; overflow: auto; min-height: 0; align-content: start; padding: 1rem .2rem; }
+.messages { display: grid; gap: .85rem; flex: 1; width: min(100%, 1040px); margin-inline: auto; overflow: auto; min-height: 0; align-content: start; padding: 1rem .2rem; }
 .bubble { min-width: 0; padding: .75rem .9rem; border: 1px solid var(--line); border-radius: .75rem; background: var(--surface); }
 .bubble[data-role='user'] { justify-self: end; max-width: 87%; border-color: #cfe3dc; background: #eaf4ef; }
 .message-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .message-sources { overflow-wrap: anywhere; }
 .message-sources blockquote p { white-space: pre-wrap; }
-.composer-area { width: min(100%, 920px); margin: 0 auto; padding: .5rem 0 1rem; }
-.is-start .composer-area { max-width: 780px; margin-bottom: auto; }
+.composer-area { width: min(100%, 1040px); margin: 0 auto; padding: .5rem 0 1rem; }
+.is-start .composer-area { max-width: 960px; margin-bottom: auto; }
 .agent-composer { position: relative; display: grid; gap: .35rem; padding: .65rem .7rem .55rem; border: 1px solid #c9d7d8; border-radius: 1rem; background: var(--surface); box-shadow: 0 6px 20px #213e3810; }
 .agent-composer:focus-within { border-color: #83ab9f; }
-.agent-composer textarea { width: 100%; min-height: 3.2rem; max-height: min(32vh, 14rem); padding: .3rem; border: 0; outline: none; resize: none; overflow-y: auto; overscroll-behavior-y: contain; }
+.agent-composer textarea { width: 100%; min-height: 4rem; max-height: min(32vh, 14rem); padding: .3rem; border: 0; outline: none; resize: none; overflow-y: auto; overscroll-behavior-y: contain; }
 .composer-bar { display: flex; align-items: flex-end; gap: .5rem; justify-content: space-between; min-width: 0; }
 .composer-options { display: flex; align-items: center; flex-wrap: wrap; gap: .25rem; min-width: 0; }
 .composer-chip { display: inline-flex; align-items: center; gap: .3rem; min-width: 0; max-width: min(100%, 12rem); border: 1px solid transparent; border-radius: .5rem; padding: .3rem .4rem; color: var(--muted); background: #f2f6f5; text-decoration: none; font-size: .82rem; }
@@ -752,6 +842,8 @@ select.composer-chip { display: inline-block; text-overflow: ellipsis; }
 ol { margin: .3rem 0 0; padding-left: 1.35rem; }
 .outcome-badge[data-outcome="failed"] { background: #f8e6e6; color: #8a2f2f; }
 .outcome-badge[data-outcome="stopped"], .outcome-badge[data-outcome="incomplete"] { background: #f7efdb; color: #77551c; }
+.task-changes { display: grid; gap: .4rem; }
+.task-diff { overflow: auto; max-height: 22rem; }
 .receipt-list { display: grid; gap: .45rem; padding-left: 1.2rem; }
 .receipt-list li > :is(code, small) { margin-left: .45rem; overflow-wrap: anywhere; }
 .receipt-list pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: .25rem 0; }
@@ -759,10 +851,7 @@ ol { margin: .3rem 0 0; padding-left: 1.35rem; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
 @media (max-width: 760px) {
-  .agent-page { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
-  .session-rail { padding: .55rem .75rem; border-right: 0; border-bottom: 1px solid var(--line); }
-  .session-actions { display: flex; flex-wrap: wrap; }
-  .session-list { max-height: 24vh; }
-  .session-delete { align-self: flex-start; margin-top: 0; }
+  .agent-page { grid-template-columns: minmax(0, 1fr); }
+  .composer-bar { flex-wrap: wrap; }
 }
 </style>

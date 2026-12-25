@@ -436,6 +436,8 @@ impl JavaClient {
         audit: &Audit,
         payload: &impl Serialize,
         workspace: Option<Arc<Workspace>>,
+        workspace_device: Option<&str>,
+        execution: Option<(&tauri::AppHandle, &crate::sandbox::changes::Journal)>,
         mut emit: impl FnMut(&str, Value) -> Result<(), JavaError>,
     ) -> Result<(), JavaError> {
         let connection = self.ready(audit).await?;
@@ -450,6 +452,9 @@ impl JavaClient {
                 .header("X-Tian-Desktop", "1")
                 .query(&[("auto", "true")])
                 .timeout(Duration::from_secs(425));
+        }
+        if let Some(device) = workspace_device {
+            request = request.header("X-Tian-Workspace-Device", device);
         }
         let response = request
             .header("Accept", "text/event-stream")
@@ -533,8 +538,9 @@ impl JavaClient {
                                     match startup {
                                         Ok(info) => {
                                             sandbox_id = Some(info.id.clone());
+                                            let workspace_path = serde_json::json!(&info)["workspacePath"].clone();
                                             emit("workspace_ready", serde_json::json!(info))?;
-                                            serde_json::json!({ "ok": true })
+                                            serde_json::json!({ "ok": true, "workspacePath": workspace_path })
                                         }
                                         Err(error) => {
                                             preparation_error = Some(error);
@@ -552,7 +558,10 @@ impl JavaClient {
                                         "tools",
                                         serde_json::json!({ "names": [call.operation()] }),
                                     )?;
-                                    let result = call.execute(manager, id, audit).await;
+                                    let (app, journal) = execution.ok_or_else(|| JavaError::new(
+                                        "workspace_protocol", "工作区操作缺少本地授权上下文。",
+                                    ))?;
+                                    let result = call.execute(manager, id, audit, app, journal).await;
                                     emit("workspace_receipt", call.receipt(&result))?;
                                     result
                                 };
@@ -863,6 +872,8 @@ mod tests {
                 .stream_agent(
                     &audit,
                     &serde_json::json!({ "localWorkspace": false }),
+                    None,
+                    None,
                     None,
                     |kind, payload| {
                         events.push((kind.to_string(), payload));

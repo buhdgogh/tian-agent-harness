@@ -2,7 +2,10 @@ use crate::{
     audit::{Audit, WorkspaceAudit},
     java_client::{JavaClient, JavaError},
     persistence::Persistence,
-    sandbox::{SandboxError, SandboxManager, Workspace, WorkspaceAccess, workspace_path},
+    sandbox::{
+        SandboxError, SandboxManager, TextEdit, Workspace, WorkspaceAccess, changes::Journal,
+        workspace_path,
+    },
 };
 use futures_util::future::{AbortHandle, Abortable};
 use serde::{Deserialize, Serialize};
@@ -101,6 +104,23 @@ pub async fn run_agent(
     };
 
     let local = local_request(&request.message).map_err(AgentError::Java)?;
+    let journal = if request.knowledge_only {
+        None
+    } else {
+        Some(task_journal(&app, &storage, &client, &request.request_id).await?)
+    };
+    let publish_review = || -> Result<(), AgentError> {
+        if let Some(journal) = &journal {
+            let review = journal.review().map_err(AgentError::Sandbox)?;
+            if review["files"]
+                .as_array()
+                .is_some_and(|files| !files.is_empty())
+            {
+                emit("workspace_changes", review).map_err(AgentError::Java)?;
+            }
+        }
+        Ok(())
+    };
     if let Some(target) = &request.target_workspace {
         validate_request(&request).map_err(AgentError::Java)?;
         let (abort, registration) = pending
@@ -146,9 +166,10 @@ pub async fn run_agent(
             }
             if let Some(operation) = local {
                 let _lease = workspace.lease().map_err(AgentError::Sandbox)?;
-                let (text, outcome) = execute_local(&workspace, &sandbox.id, operation)
-                    .await
-                    .map_err(AgentError::Sandbox)?;
+                let (text, outcome) =
+                    execute_local(&workspace, &sandbox.id, operation, &app, journal.as_ref())
+                        .await
+                        .map_err(AgentError::Sandbox)?;
                 emit("route", json!({ "strategy": "SANDBOX" })).map_err(AgentError::Java)?;
                 emit("delta", json!({ "text": text })).map_err(AgentError::Java)?;
                 done =
@@ -157,27 +178,35 @@ pub async fn run_agent(
             }
             let payload = agent_payload(&request, true);
             match Abortable::new(
-                client.stream_agent(&audit, &payload, Some(workspace), |event, data| {
-                    match event {
-                        "run" => {
-                            trace = data.get("runId").and_then(Value::as_str).map(str::to_owned);
-                            audit.record_workspace(
-                                "run_workspace_bind_trace",
-                                "ok",
-                                start,
-                                trace.as_deref(),
-                                &scope,
-                            );
+                client.stream_agent(
+                    &audit,
+                    &payload,
+                    Some(workspace),
+                    None,
+                    journal.as_ref().map(|journal| (&app, journal)),
+                    |event, data| {
+                        match event {
+                            "run" => {
+                                trace =
+                                    data.get("runId").and_then(Value::as_str).map(str::to_owned);
+                                audit.record_workspace(
+                                    "run_workspace_bind_trace",
+                                    "ok",
+                                    start,
+                                    trace.as_deref(),
+                                    &scope,
+                                );
+                            }
+                            "done" => {
+                                done = Some(data);
+                                return Ok(());
+                            }
+                            "workspace_ready" => return Ok(()),
+                            _ => {}
                         }
-                        "done" => {
-                            done = Some(data);
-                            return Ok(());
-                        }
-                        "workspace_ready" => return Ok(()),
-                        _ => {}
-                    }
-                    forward_agent_event(event, data, &emit)
-                }),
+                        forward_agent_event(event, data, &emit)
+                    },
+                ),
                 registration,
             )
             .await
@@ -230,6 +259,7 @@ pub async fn run_agent(
                 &scope,
             );
         }
+        publish_review()?;
         result?;
         if let Some(data) = done {
             emit("done", data).map_err(AgentError::Java)?;
@@ -260,9 +290,10 @@ pub async fn run_agent(
                 .map_err(AgentError::Sandbox)?;
             emit("workspace_ready", json!(sandbox)).map_err(AgentError::Java)?;
             let _lease = workspace.lease().map_err(AgentError::Sandbox)?;
-            let (text, outcome) = execute_local(&workspace, &sandbox.id, operation)
-                .await
-                .map_err(AgentError::Sandbox)?;
+            let (text, outcome) =
+                execute_local(&workspace, &sandbox.id, operation, &app, journal.as_ref())
+                    .await
+                    .map_err(AgentError::Sandbox)?;
             status = outcome;
             emit("delta", json!({ "text": text })).map_err(AgentError::Java)?;
             let status = if outcome == "ok" {
@@ -279,6 +310,7 @@ pub async fn run_agent(
             Err(AgentError::Java(error)) => error.code,
         };
         audit.record("sandbox", name, outcome, start, None);
+        publish_review()?;
         return result;
     }
 
@@ -288,6 +320,16 @@ pub async fn run_agent(
     } else {
         Some(workspace_for_chat(&app, &manager, &storage, &client, &request.chat_id).await?)
     };
+    let workspace_device = if workspace.is_some() {
+        Some(
+            storage
+                .scope(&client)
+                .await
+                .map_err(|error| AgentError::Java(JavaError::new(error.code, error.message)))?,
+        )
+    } else {
+        None
+    };
     let mut trace = None::<String>;
     let (_, registration) = pending
         .register(&request.request_id)
@@ -296,16 +338,24 @@ pub async fn run_agent(
     let payload = agent_payload(&request, false);
 
     let response = Abortable::new(
-        client.stream_agent(&audit, &payload, workspace.clone(), |event, data| {
-            if event == "run" {
-                trace = data.get("runId").and_then(Value::as_str).map(str::to_owned);
-            }
-            forward_agent_event(event, data, &emit)
-        }),
+        client.stream_agent(
+            &audit,
+            &payload,
+            workspace.clone(),
+            workspace_device.as_deref(),
+            journal.as_ref().map(|journal| (&app, journal)),
+            |event, data| {
+                if event == "run" {
+                    trace = data.get("runId").and_then(Value::as_str).map(str::to_owned);
+                }
+                forward_agent_event(event, data, &emit)
+            },
+        ),
         registration,
     )
     .await;
     pending.0.lock().await.remove(&request.request_id);
+    publish_review()?;
     let result = match response {
         Ok(result) => result,
         Err(_) => Err(cancelled()),
@@ -438,8 +488,8 @@ fn forward_agent_event(
                 .and_then(Value::as_str)
                 .unwrap_or("Java Agent 执行失败。"),
         )),
-        "run" | "usage" | "route" | "task" | "thinking" | "tools" | "delta" | "done" | "workspace_ready"
-        | "workspace_receipt" => emit(event, data),
+        "run" | "usage" | "route" | "task" | "thinking" | "tools" | "delta" | "done"
+        | "workspace_ready" | "workspace_receipt" => emit(event, data),
         _ => Ok(()),
     }
 }
@@ -572,10 +622,12 @@ pub(crate) async fn execute_local(
     manager: &Workspace,
     id: &str,
     operation: Local<'_>,
+    app: &AppHandle,
+    journal: Option<&Journal>,
 ) -> Result<(String, &'static str), SandboxError> {
     match operation {
         Local::Exec(command) => {
-            let result = manager.exec(id, command.to_string()).await?;
+            let result = manager.exec_approved(app, id, command, false).await?;
             let text = format!(
                 "退出码 {}\n\n标准输出\n{}\n\n标准错误\n{}{}",
                 result.exit_code,
@@ -629,10 +681,59 @@ pub(crate) async fn execute_local(
             Ok((text, "ok"))
         }
         Local::Write(path, content) => {
-            manager.write_file(id, path, content).await?;
+            let journal = journal
+                .ok_or_else(|| SandboxError::invalid_workspace("缺少本次任务的变更记录。"))?;
+            manager
+                .edit_approved(app, journal, id, path, TextEdit::Overwrite(content))
+                .await?;
             Ok((format!("已写入：{path}"), "ok"))
         }
     }
+}
+
+async fn task_journal(
+    app: &AppHandle,
+    storage: &Persistence,
+    client: &JavaClient,
+    id: &str,
+) -> Result<Journal, AgentError> {
+    let scope = storage
+        .scope(client)
+        .await
+        .map_err(|error| AgentError::Java(JavaError::new(error.code, error.message)))?;
+    let data = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| AgentError::Sandbox(SandboxError::invalid_workspace(error.to_string())))?;
+    Journal::new(&data, &scope, id).map_err(AgentError::Sandbox)
+}
+
+#[tauri::command]
+pub async fn undo_workspace_changes(
+    app: AppHandle,
+    task_id: String,
+    storage: State<'_, Persistence>,
+    client: State<'_, JavaClient>,
+    audit: State<'_, Audit>,
+) -> Result<(), AgentError> {
+    let start = Instant::now();
+    let journal = task_journal(&app, &storage, &client, &task_id).await?;
+    if let Err(error) = journal.approve_undo(&app).await {
+        audit.record("sandbox", "workspace_undo", error.code(), start, None);
+        return Err(AgentError::Sandbox(error));
+    }
+    let result = tauri::async_runtime::spawn_blocking(move || journal.undo())
+        .await
+        .map_err(|error| AgentError::Sandbox(SandboxError::invalid_workspace(error.to_string())))?
+        .map_err(AgentError::Sandbox);
+    audit.record(
+        "sandbox",
+        "workspace_undo",
+        result.as_ref().map_or_else(|error| error.code(), |_| "ok"),
+        start,
+        None,
+    );
+    result
 }
 
 #[cfg(test)]
@@ -642,7 +743,8 @@ mod tests {
     #[test]
     fn model_usage_is_forwarded_without_losing_unknown_cache_fields() -> Result<(), JavaError> {
         let received = std::cell::RefCell::new(None);
-        let usage = json!({ "outputTokensPerSecond": 42.5, "cacheHitRate": null, "estimated": true });
+        let usage =
+            json!({ "outputTokensPerSecond": 42.5, "cacheHitRate": null, "estimated": true });
         forward_agent_event("usage", usage.clone(), &|event, value| {
             *received.borrow_mut() = Some((event.to_owned(), value));
             Ok(())

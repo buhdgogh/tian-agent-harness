@@ -115,16 +115,58 @@ public class AgentWorkflowService implements IAgentWorkflowService {
         if (spaceId != null) input.put("spaceId", spaceId);
         var writeMessages = chatId == null || chatId.isBlank() ? null : agentService.messageWriter(conversationId);
         if (writeMessages != null) writeMessages.accept(List.of(new UserMessage(objective)));
-        return taskCenter.submit(TaskType.AGENT_WORKFLOW, ownerId, input, context -> {
-            var result = executeWorkflow(context, goal, chatId, reviewEnabled, spaceId, medical, skillInstructions);
-            if (writeMessages != null && result.executionResult() != null && !result.executionResult().isBlank()) {
-                context.update(99, "保存会话", "正在保存工作流的最终回答");
-                writeMessages.accept(List.of(new AssistantMessage(result.executionResult())));
-            }
+        var settings = objectMapper.createObjectNode().put("skillInstructions", skillInstructions)
+                .put("publishAnswer", writeMessages != null);
+        Map<String, com.fasterxml.jackson.databind.JsonNode> checkpoints = new LinkedHashMap<>();
+        checkpoints.put("workflow/v1", settings);
+        var run = AgentRunContext.current();
+        if (run != null && run.modelProviderId() != null) {
+            checkpoints.put("workflow/model", objectMapper.getNodeFactory().textNode(run.modelProviderId()));
+        }
+        return taskCenter.submit(TaskType.AGENT_WORKFLOW, ownerId, input, checkpoints, this::executeSavedWorkflow);
+    }
+
+    @org.springframework.context.event.EventListener(org.springframework.context.event.ContextRefreshedEvent.class)
+    public void resumeInterruptedWorkflows() {
+        taskCenter.resumeWorkflows(this::executeSavedWorkflow);
+    }
+
+    private WorkflowResult executeSavedWorkflow(AsyncTaskCenter.TaskContext context) throws Exception {
+        context.verifyToolResults();
+        WorkflowStepCheckpoint.restoreSources(context, objectMapper);
+        var settings = context.checkpoint("workflow/v1");
+        var input = context.input();
+        String chatId = (String) input.get("chatId");
+        var existing = context.checkpoint("workflow/result");
+        WorkflowResult result;
+        if (existing == null) {
+            result = executeWorkflow(context, (String) input.get("objective"), chatId,
+                    Boolean.TRUE.equals(input.get("reviewEnabled")), (String) input.get("spaceId"),
+                    Boolean.TRUE.equals(input.get("medical")), settings.path("skillInstructions").asText());
             var run = AgentRunContext.current();
-            return run == null ? result : new WorkflowResult(result.plan(), result.executions(),
+            if (run != null) result = new WorkflowResult(result.plan(), result.executions(),
                     result.executionResult(), result.review(), result.iteration(), run.knowledgeSources());
-        });
+            context.checkpoint("workflow/result", objectMapper.valueToTree(result));
+        } else {
+            result = objectMapper.convertValue(existing, WorkflowResult.class);
+        }
+        if (settings.path("publishAnswer").asBoolean() && result.executionResult() != null
+                && !result.executionResult().isBlank() && context.checkpoint("workflow/publish") == null) {
+            context.update(99, "保存会话", "正在保存工作流的最终回答");
+            // Reserve publication first. The task result remains available if chat publication is interrupted.
+            context.checkpoint("workflow/publish", objectMapper.getNodeFactory().booleanNode(true));
+            agentService.messageWriter(chatId).accept(List.of(new AssistantMessage(result.executionResult())));
+        }
+        return result;
+    }
+
+    private <T> T saved(AsyncTaskCenter.TaskContext context, String key, Class<T> type,
+                        java.util.function.Supplier<T> execute) {
+        var checkpoint = context.checkpoint(key);
+        if (checkpoint != null) return objectMapper.convertValue(checkpoint, type);
+        T value = execute.get();
+        context.checkpoint(key, objectMapper.valueToTree(value));
+        return value;
     }
 
     private WorkflowResult executeWorkflow(AsyncTaskCenter.TaskContext context, String objective, String chatId,
@@ -150,11 +192,17 @@ public class AgentWorkflowService implements IAgentWorkflowService {
         for (int iteration = 1; iteration <= MAX_ITERATIONS; iteration++) {
             context.update(iteration == 1 ? 10 : 55, "LLM 动态规划",
                     iteration == 1 ? "Planner 正在拆解用户目标" : "Planner 正在根据审查意见重规划");
-            plan = createPlan(objective, modelObjective, routeHint, feedback, medical);
+            String iterationKey = "iteration/" + iteration;
+            String priorFeedback = feedback;
+            plan = saved(context, iterationKey + "/plan", WorkflowPlan.class,
+                    () -> createPlan(objective, modelObjective, routeHint, priorFeedback, medical));
             executions = executePlan(context, objective, plan, iteration, spaceId, medical, skillInstructions, chatId);
 
             context.update(iteration == 1 ? 65 : 82, "结果整合", "正在整合动态步骤的执行结果");
-            result = synthesize(modelObjective, plan, executions);
+            var currentPlan = plan;
+            var currentExecutions = executions;
+            result = saved(context, iterationKey + "/synthesis", String.class,
+                    () -> synthesize(modelObjective, currentPlan, currentExecutions));
 
             if (!reviewEnabled) {
                 review = new ReviewResult(true, requiresMedicalReview, requiresMedicalReview ? "DOCTOR_OR_PHARMACIST" : "NONE",
@@ -164,15 +212,21 @@ public class AgentWorkflowService implements IAgentWorkflowService {
 
             context.update(iteration == 1 ? 75 : 90, "LLM 独立复核",
                     "Reviewer 正在校验目标覆盖、证据、引用、不确定性和安全边界");
-            review = review(modelObjective, plan, executions, result, medical, requiresMedicalReview);
+            String synthesized = result;
+            review = saved(context, iterationKey + "/review", ReviewResult.class,
+                    () -> review(modelObjective, currentPlan, currentExecutions, synthesized, medical, requiresMedicalReview));
             if (review.passed()) {
                 return new WorkflowResult(markCompleted(plan), executions, result, review, iteration);
             }
 
             if (iteration < MAX_ITERATIONS && !review.replanRequired()) {
                 context.update(80, "按审查意见修订", "Executor 正在修订最终结果");
-                result = revise(modelObjective, result, review);
-                ReviewResult revisedReview = review(modelObjective, plan, executions, result, medical, requiresMedicalReview);
+                var priorReview = review;
+                result = saved(context, iterationKey + "/revision", String.class,
+                        () -> revise(modelObjective, synthesized, priorReview));
+                String revision = result;
+                ReviewResult revisedReview = saved(context, iterationKey + "/revision-review", ReviewResult.class,
+                        () -> review(modelObjective, currentPlan, currentExecutions, revision, medical, requiresMedicalReview));
                 if (revisedReview.passed()) {
                     return new WorkflowResult(markCompleted(plan), executions, result, revisedReview, iteration);
                 }
@@ -197,8 +251,16 @@ public class AgentWorkflowService implements IAgentWorkflowService {
                                             WorkflowPlan plan, int iteration, String spaceId, boolean medical,
                                             String skillInstructions, String attachmentChatId) throws Exception {
         Map<String, WorkflowStep> pending = new LinkedHashMap<>();
-        plan.steps().forEach(step -> pending.put(step.id(), step));
         Map<String, StepExecution> completed = new LinkedHashMap<>();
+        String stepPrefix = "iteration/" + iteration + "/step/";
+        for (var step : plan.steps()) {
+            var state = context.checkpoint(stepPrefix + step.id() + "/state");
+            if (state != null && "COMPLETED".equals(state.path("status").asText())) {
+                completed.put(step.id(), objectMapper.convertValue(state.get("result"), StepExecution.class));
+            } else {
+                pending.put(step.id(), step);
+            }
+        }
 
         while (!pending.isEmpty()) {
             List<WorkflowStep> ready = pending.values().stream()
@@ -217,8 +279,25 @@ public class AgentWorkflowService implements IAgentWorkflowService {
 
             Map<String, StepExecution> completedSnapshot = Map.copyOf(completed);
             List<Future<StepExecution>> futures = ready.stream()
-                    .map(step -> workflowStepExecutor.submit(
-                            () -> executeStep(objective, step, completedSnapshot, spaceId, medical, skillInstructions, attachmentChatId)))
+                    .map(step -> workflowStepExecutor.submit(() -> {
+                        String key = stepPrefix + step.id();
+                        context.checkpoint(key + "/state", objectMapper.createObjectNode().put("status", "RUNNING"));
+                        var checkpoint = new WorkflowStepCheckpoint(context, objectMapper, key);
+                        try {
+                            var result = checkpoint.execute(() -> executeStep(objective, step, completedSnapshot,
+                                    spaceId, medical, skillInstructions, attachmentChatId));
+                            checkpoint.verifyToolResults();
+                            var state = objectMapper.createObjectNode().put("status", "COMPLETED");
+                            state.set("result", objectMapper.valueToTree(result));
+                            context.checkpoint(key + "/state", state);
+                            return result;
+                        } catch (RuntimeException failure) {
+                            if (!Thread.currentThread().isInterrupted()) {
+                                context.checkpoint(key + "/state", objectMapper.createObjectNode().put("status", "FAILED"));
+                            }
+                            throw failure;
+                        }
+                    }))
                     .toList();
             List<StepExecution> batchResults;
             try {

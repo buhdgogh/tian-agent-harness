@@ -81,6 +81,7 @@ fn file_edits_preserve_existing_content_and_readonly_authorization() {
                 status: "ready",
             },
             cancelled: Arc::new(AtomicBool::new(false)),
+            observed_files: HashMap::new(),
         });
         assert!(
             workspace
@@ -117,6 +118,86 @@ fn file_edits_preserve_existing_content_and_readonly_authorization() {
         *readonly.active.lock().await = workspace.active.lock().await.clone();
         assert!(readonly.write_file("test", "x.txt", "bad").await.is_err());
         assert!(readonly.exec("test", "echo bad".into()).await.is_err());
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn overlapping_workspaces_share_shell_lock_and_reject_stale_edits() {
+    let fixture = Fixture::new();
+    let root = fixture.workspace();
+    let nested = root.join("nested");
+    fs::create_dir(&nested).unwrap();
+    let file = nested.join("source.txt");
+    fs::write(&file, "setting=old\nkeep\n").unwrap();
+
+    let (first, first_id, second, second_id) = tauri::async_runtime::block_on(async {
+        let first = Workspace::default();
+        let second = Workspace::default();
+        first
+            .bind_directory(workspace_path(root).unwrap())
+            .await
+            .unwrap();
+        second
+            .bind_directory(workspace_path(nested.clone()).unwrap())
+            .await
+            .unwrap();
+        let first_id = first.prepare_for_agent().await.unwrap().id;
+        let second_id = second.prepare_for_agent().await.unwrap().id;
+        second.read_file(&second_id, "source.txt").await.unwrap();
+        (first, first_id, second, second_id)
+    });
+
+    let shell_lock =
+        windows::WorkspaceLock::try_acquire(Path::new(&workspace_path(nested.clone()).unwrap()))
+            .unwrap();
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                tauri::async_runtime::block_on(async {
+                    for error in [
+                        first
+                            .write_file(&first_id, "nested/source.txt", "overwrite")
+                            .await
+                            .unwrap_err(),
+                        second
+                            .create_file(&second_id, "new.txt", "new")
+                            .await
+                            .unwrap_err(),
+                        second
+                            .replace_file(&second_id, "source.txt", "setting", "changed")
+                            .await
+                            .unwrap_err(),
+                    ] {
+                        assert_eq!(error.code(), "workspace_busy");
+                    }
+                })
+            })
+            .join()
+            .unwrap();
+    });
+    assert!(!nested.join("new.txt").exists());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "setting=old\nkeep\n");
+    drop(shell_lock);
+
+    tauri::async_runtime::block_on(async {
+        first
+            .replace_file(&first_id, "nested/source.txt", "old", "new")
+            .await
+            .unwrap();
+        // The requested fragment still matches, so this only fails if the earlier read was checked.
+        let stale = second
+            .replace_file(&second_id, "source.txt", "setting", "updated")
+            .await
+            .unwrap_err();
+        assert_eq!(stale.code(), "file_conflict");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "setting=new\nkeep\n");
+        second.read_file(&second_id, "source.txt").await.unwrap();
+        second
+            .replace_file(&second_id, "source.txt", "setting", "updated")
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "updated=new\nkeep\n");
     });
 }
 

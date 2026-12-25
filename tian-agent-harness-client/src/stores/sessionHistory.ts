@@ -46,6 +46,7 @@ export function reconcileHistory(cached: ChatMessage[], received: ChatMessage[])
         taskId: localAnswer.taskId,
         workspace: localAnswer.workspace,
         receipts: localAnswer.receipts,
+        changes: localAnswer.changes,
         targetWorkspace: localAnswer.targetWorkspace,
         outputDirectory: localAnswer.outputDirectory,
         cleanupWarning: localAnswer.cleanupWarning,

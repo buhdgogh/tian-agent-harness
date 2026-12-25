@@ -52,11 +52,21 @@ import java.util.Map;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Pattern;
 
 /** Agent 工作台对话、任务分发及兼容的医疗接口。 */
 @RestController
 @RequestMapping("/ai")
 public class AiController {
+    private static final Pattern DESKTOP_RESUME_REQUEST = Pattern.compile(
+            "(?:请(?:你|帮我)?|帮我|麻烦(?:你)?|那就)?"
+                    + "(?:继续|接着|恢复|续跑)(?:完成|执行|运行|处理|做完|做)?"
+                    + "(?:(?:上述|上面|上次|之前|刚才|刚刚|上一个|上一轮|未完成|中断|原来)(?:的)?(?:任务|工作|流程|内容)"
+                    + "|(?:刚才|上次|之前|中断的)(?:没|未)做完的(?:任务|工作)|下去)?"
+                    + "(?:吧|一下)?[。！!]*"
+                    + "|(?:please\\s+)?(?:resume|continue)(?:\\s+(?:the\\s+)?(?:(?:previous|interrupted|unfinished)\\s+)?(?:task|workflow))?[.!]*",
+            Pattern.CASE_INSENSITIVE);
+
     @Resource
     private MedicalAdvisorService advisorService;
 
@@ -72,6 +82,8 @@ public class AiController {
     @Resource private MedicalSafetyService medicalSafety;
     @Resource private LocalWorkspaceReads localWorkspaces;
     @Resource private DesktopWorkspaceAgent desktopWorkspaceAgent;
+    @Resource private com.tianaiagent.domain.task.service.AsyncTaskCenter taskCenter;
+    @Resource private com.fasterxml.jackson.databind.ObjectMapper objectMapper;
     @Resource private SessionAttachmentService sessionAttachments;
 
     @GetMapping("/sessions")
@@ -220,6 +232,12 @@ public class AiController {
             HttpServletRequest connection, HttpServletResponse response) {
         requireDesktop(connection, identity);
         request.validate();
+        String input = request.message().strip();
+        String explicitCheckpoint = input.matches("/resume [a-f0-9]{32}") ? input.substring(8) : null;
+        if (explicitCheckpoint != null && !auto) throw new IllegalArgumentException("请在原工作区会话中恢复任务");
+        boolean resumeRequested = auto && DESKTOP_RESUME_REQUEST.matcher(input).matches();
+        String deviceHeader = connection.getHeader("X-Tian-Workspace-Device");
+        String device = deviceHeader != null && deviceHeader.matches("[a-f0-9]{64}") ? deviceHeader : null;
         WorkspaceConversation conversation = workspaceConversation(request, identity);
         var supplementalHistory = desktopHistory(request);
         List<String> recent = !auto || request.recentRequests() == null ? List.of() : request.recentRequests().stream()
@@ -234,6 +252,23 @@ public class AiController {
             output.attach(agentStreamExecutor.submit(() -> AgentRunContext.within(run, () -> {
                 try {
                     output.started();
+                    if (explicitCheckpoint != null || resumeRequested) {
+                        String checkpointId = explicitCheckpoint;
+                        if (checkpointId == null) {
+                            var candidates = taskCenter.pendingDesktopCheckpoints(identity.ownerId(), conversation.chatId(), device);
+                            if (candidates.size() != 1) {
+                                output.delta(candidates.isEmpty()
+                                        ? "当前会话没有可续跑的工作区任务。请确认你在发起任务的桌面客户端和原工作区会话中。"
+                                        : "当前会话有多个待恢复任务。请在对应任务的进度中找到检查点，发送 `/resume <检查点 ID>` 指定要继续的任务。");
+                                output.complete();
+                                return null;
+                            }
+                            checkpointId = candidates.getFirst();
+                        }
+                        runDesktopCheckpoint(request, identity, conversation, run, output, checkpointId, null, "", List.of(), auto, device);
+                        output.complete();
+                        return null;
+                    }
                     output.workspacePhase(0, "判断是否使用工作区");
                     var history = agentService.getChatMessages(conversation.chatId()).stream()
                             .filter(message -> message instanceof UserMessage
@@ -251,30 +286,10 @@ public class AiController {
                     }
                     if (plan.workspace()) {
                         memoryRegistry.touch(ConversationMemoryRegistry.MEDICAL_AGENT, conversation.chatId());
-                        var writeTurn = agentService.completedTurnWriter(conversation.chatId());
-                        var turnAnswer = new StringBuilder();
                         String skillInstructions = resolveSkills(identity.ownerId(), request.message(), recent, selected, false);
-                        localWorkspaces.openDesktop(run.id(), identity.ownerId(), output::desktopWorkspaceRequest);
-                        output.send("route", Map.of("strategy", "WORKSPACE_TEAM", "workspaceRoles", plan.roles()));
-                        output.workspacePhase(0, "本轮计划 · " + plan.steps());
-                        if (auto) {
-                            output.workspacePhase(0, "准备当前会话的工作区授权");
-                            AgentRunContext.stage("准备工作区授权", () -> {
-                                localWorkspaces.prepareDesktop(run.id());
-                                return null;
-                            });
-                        }
                         var context = new java.util.ArrayList<>(history);
                         context.addAll(supplementalHistory);
-                        try {
-                            desktopWorkspaceAgent.run(request.message(), plan, run, skillInstructions, context,
-                                    output::workspacePhase, text -> { turnAnswer.append(text); output.delta(text); }, conversation.chatId());
-                        } catch (RuntimeException failure) {
-                            turnAnswer.append("\n本轮执行中断，未确认完成。");
-                            throw failure;
-                        } finally {
-                            writeTurn.accept(request.message(), turnAnswer.toString());
-                        }
+                        runDesktopCheckpoint(request, identity, conversation, run, output, null, plan, skillInstructions, context, auto, device);
                     } else {
                         String skillInstructions = resolveSkills(identity.ownerId(), request.message(), recent, selected, conversation.medical());
                         memoryRegistry.touch(ConversationMemoryRegistry.MEDICAL_AGENT, conversation.chatId());
@@ -291,6 +306,74 @@ public class AiController {
             output.fail(e);
         }
         return output.emitter();
+    }
+
+    private void runDesktopCheckpoint(ChatRequest request, RequestIdentity identity, WorkspaceConversation conversation,
+                                      AgentRunAudit.Run run, SseDispatchOutput output, String resumeId,
+                                      DesktopWorkspaceAgent.WorkspacePlan plan, String skills, List<Message> history, boolean auto, String device) {
+        String id = resumeId == null ? run.id() : resumeId;
+        var task = taskCenter.attachDesktop(id, identity.ownerId(), conversation.chatId(), resumeId != null);
+        try {
+            String objective = request.message();
+            if (resumeId == null) {
+                var settings = objectMapper.createObjectNode().put("objective", objective).put("skills", skills)
+                        .put("model", request.modelProviderId()).put("device", device);
+                settings.set("plan", objectMapper.valueToTree(plan));
+                var messages = settings.putArray("history");
+                for (var message : history) messages.addObject().put("user", message instanceof UserMessage).put("text", message.getText());
+                task.checkpoint("desktop/settings", settings);
+            } else {
+                var settings = task.checkpoint("desktop/settings");
+                if (settings == null || device == null || !device.equals(settings.path("device").asText())) {
+                    throw new ModelUnavailableException("WORKSPACE_RESUME", "请在发起任务的桌面客户端恢复");
+                }
+                if (!java.util.Objects.equals(settings.path("model").asText(null), request.modelProviderId())) {
+                    throw new ModelUnavailableException("WORKSPACE_RESUME", "请使用原任务的模型设置重新连接");
+                }
+                objective = settings.path("objective").asText();
+                skills = settings.path("skills").asText();
+                plan = objectMapper.convertValue(settings.path("plan"), DesktopWorkspaceAgent.WorkspacePlan.class);
+                var restored = new java.util.ArrayList<Message>();
+                for (var message : settings.path("history")) {
+                    String content = message.path("text").asText();
+                    restored.add(message.path("user").asBoolean() ? new UserMessage(content) : new AssistantMessage(content));
+                }
+                history = restored;
+            }
+            task.verifyToolResults();
+            localWorkspaces.openDesktop(run.id(), identity.ownerId(), output::desktopWorkspaceRequest);
+            output.send("route", Map.of("strategy", "WORKSPACE_TEAM", "workspaceRoles", plan.roles()));
+            output.workspacePhase(0, "本轮计划 · " + plan.steps() + " · 检查点 " + id);
+            if (auto) {
+                var ready = AgentRunContext.stage("准备工作区授权", () -> localWorkspaces.prepareDesktop(run.id()));
+                String path = ready.path("workspacePath").asText();
+                var original = task.checkpoint("desktop/workspace");
+                if (resumeId != null && (original == null || path.isBlank() || !original.asText().equals(path))) {
+                    throw new ModelUnavailableException("WORKSPACE_RESUME", "恢复需要同一工作区目录和支持检查点的桌面客户端");
+                }
+                if (resumeId == null && !path.isBlank()) task.checkpoint("desktop/workspace", objectMapper.valueToTree(path));
+            }
+            if (resumeId != null) output.workspacePhase(0, "已找到原任务，从检查点继续");
+            var answer = new StringBuilder();
+            desktopWorkspaceAgent.run(objective, plan, run, skills, history, output::workspacePhase,
+                    text -> { answer.append(text); output.delta(text); }, conversation.chatId(), task, objectMapper);
+            String originalRequest = objective;
+            task.complete(() -> {
+                if (task.checkpoint("desktop/publication") == null) {
+                    task.checkpoint("desktop/publication", objectMapper.getNodeFactory().booleanNode(true));
+                    agentService.completedTurnWriter(conversation.chatId()).accept(originalRequest, answer.toString());
+                }
+                return answer.toString();
+            });
+        } catch (RuntimeException failure) {
+            try { task.verifyToolResults(); }
+            catch (IllegalStateException uncertain) {
+                throw new ModelUnavailableException("WORKSPACE_RESUME", uncertain.getMessage());
+            }
+            throw failure;
+        } finally {
+            task.detachDesktop();
+        }
     }
 
     @PostMapping("/desktop-workspace/{runId}/results/{requestId}")

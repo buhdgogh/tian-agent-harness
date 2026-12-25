@@ -12,6 +12,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.ai.chat.messages.UserMessage;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
@@ -799,6 +801,65 @@ class ModelRoutingIntegrationTest {
                 .contains("测试通过", "remote-desktop-receipt", "event:done");
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"继续完成上述任务", "接着做上次的任务。", "/resume"})
+    void desktopResumeSkipsSavedFileWriteAndCommand(String message) throws Exception {
+        String chatId = "desktop-resume-" + java.util.UUID.randomUUID();
+        String checkpointId = java.util.UUID.randomUUID().toString().replace("-", "");
+        String device = "b".repeat(64);
+        String directory = "C:/workspace";
+        String storageId = ConversationScope.storageId("trace_owner", chatId, "general");
+        var checkpoint = tasks.attachDesktop(checkpointId, "trace_owner", storageId, false);
+        var settings = mapper.createObjectNode().put("objective", "桌面角色集成验证：复核原有修改").put("skills", "").put("device", device);
+        settings.set("plan", mapper.readTree("{\"workspace\":true,\"roles\":[\"EDIT\",\"TEST\",\"REVIEW\"],\"excluded\":[]}"));
+        settings.putArray("history");
+        checkpoint.checkpoint("desktop/settings", settings);
+        checkpoint.checkpoint("desktop/workspace", mapper.valueToTree(directory));
+        checkpoint.checkpoint("desktop/role/EDIT/state", mapper.readTree("{\"status\":\"COMPLETED\",\"result\":\"文件已保存\"}"));
+        checkpoint.checkpoint("desktop/role/TEST/state", mapper.readTree("{\"status\":\"COMPLETED\",\"result\":\"测试已运行\"}"));
+        checkpoint.detachDesktop();
+
+        var payload = mapper.createObjectNode().put("chatId", chatId)
+                .put("message", "/resume".equals(message) ? message + " " + checkpointId : message);
+        var pending = mvc.perform(post("/ai/desktop-workspace/stream").param("auto", "true").header("Authorization", OWNER)
+                        .header("X-Tian-Desktop", "1").header("X-Tian-Workspace-Device", device)
+                        .contentType(MediaType.APPLICATION_JSON).content(payload.toString()))
+                .andExpect(request().asyncStarted()).andReturn();
+        var preparation = awaitWorkspaceEvent(pending, 0);
+        String runId = preparation.path("runId").asText();
+        assertThat(preparation.path("request").path("action").asText()).isEqualTo("PREPARE");
+        replyWorkspaceTool(runId, preparation.path("request").path("requestId").asText(),
+                mapper.createObjectNode().put("ok", true).put("workspacePath", directory).toString());
+        var review = awaitWorkspaceEvent(pending, 1).path("request");
+        assertThat(review.path("action").asText()).isEqualTo("READ");
+        replyWorkspaceTool(runId, review.path("requestId").asText(), "{\"ok\":true}");
+        var response = mvc.perform(asyncDispatch(pending)).andExpect(status().isOk()).andReturn().getResponse();
+        assertThat(response.getContentAsString(StandardCharsets.UTF_8)).contains("已找到原任务，从检查点继续", "event:done")
+                .doesNotContain("\"action\":\"WRITE\"", "\"action\":\"TEST\"");
+        assertThat(tasks.get(checkpointId).getStatus()).isEqualTo(TaskStatus.COMPLETED);
+    }
+
+    @Test
+    void naturalResumeDoesNotAttachAnotherDevicesCheckpoint() throws Exception {
+        String chatId = "desktop-resume-" + java.util.UUID.randomUUID();
+        String checkpointId = java.util.UUID.randomUUID().toString().replace("-", "");
+        String storageId = ConversationScope.storageId("trace_owner", chatId, "general");
+        var checkpoint = tasks.attachDesktop(checkpointId, "trace_owner", storageId, false);
+        checkpoint.checkpoint("desktop/settings", mapper.createObjectNode().put("device", "a".repeat(64)));
+        checkpoint.checkpoint("desktop/workspace", mapper.valueToTree("C:/workspace"));
+        checkpoint.detachDesktop();
+
+        var payload = mapper.createObjectNode().put("chatId", chatId).put("message", "继续完成上述任务");
+        var pending = mvc.perform(post("/ai/desktop-workspace/stream").param("auto", "true").header("Authorization", OWNER)
+                        .header("X-Tian-Desktop", "1").header("X-Tian-Workspace-Device", "b".repeat(64))
+                        .contentType(MediaType.APPLICATION_JSON).content(payload.toString()))
+                .andExpect(request().asyncStarted()).andReturn();
+        var response = mvc.perform(asyncDispatch(pending)).andExpect(status().isOk()).andReturn().getResponse();
+        assertThat(response.getContentAsString(StandardCharsets.UTF_8)).contains("当前会话没有可续跑的工作区任务")
+                .doesNotContain(checkpointId, "\"action\":\"PREPARE\"");
+        assertThat(tasks.get(checkpointId).getStatus()).isEqualTo(TaskStatus.PENDING);
+    }
+
     @Test
     void desktopWorkspaceTracesFourRolesAndKeepsTheBrowserReadOnly() throws Exception {
         String payload = mapper.createObjectNode().put("chatId", "desktop-" + java.util.UUID.randomUUID())
@@ -1111,7 +1172,7 @@ class ModelRoutingIntegrationTest {
         assertThat(allNames).contains("listSkillResources", "readSkillResource");
         var tools = allNames.stream().filter(name -> !java.util.Set.of("listSkillResources", "readSkillResource").contains(name)).toList();
         switch (tool) {
-            case "WRITE" -> assertThat(tools).containsExactlyInAnyOrder("LIST", "READ", "WRITE", "REPLACE");
+            case "WRITE" -> assertThat(tools).containsExactlyInAnyOrder("LIST", "READ", "WRITE", "REPLACE", "DELETE");
             case "TEST" -> assertThat(tools).containsExactlyInAnyOrder("LIST", "READ", "TEST");
             default -> assertThat(tools).containsExactlyInAnyOrder("LIST", "READ");
         }

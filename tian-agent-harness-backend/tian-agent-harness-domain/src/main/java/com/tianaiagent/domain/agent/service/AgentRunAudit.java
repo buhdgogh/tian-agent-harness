@@ -228,6 +228,14 @@ public class AgentRunAudit {
             return List.copyOf(knowledgeSources.values());
         }
 
+        synchronized Map<String, KnowledgeSource> checkpointSources() {
+            return new LinkedHashMap<>(knowledgeSources);
+        }
+
+        synchronized void restoreCheckpointSources(Map<String, KnowledgeSource> sources) {
+            knowledgeSources.putAll(sources);
+        }
+
         public synchronized void event(AgentRun.Event event) {
             if (!"RUNNING".equals(status)) return;
             if (events.size() < MAX_EVENTS) events.add(event);

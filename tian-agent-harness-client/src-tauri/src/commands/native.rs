@@ -121,6 +121,7 @@ pub async fn release_workspace(
 
 #[tauri::command]
 pub async fn exec_in_sandbox(
+    app: AppHandle,
     workspace_id: String,
     cmd: String,
     manager: State<'_, SandboxManager>,
@@ -131,7 +132,7 @@ pub async fn exec_in_sandbox(
         let workspace = manager.workspace(&workspace_id).await?;
         let binding = workspace.prepare_for_agent().await?;
         let _lease = workspace.lease()?;
-        workspace.exec(&binding.id, cmd).await
+        workspace.exec_approved(&app, &binding.id, &cmd, false).await
     }
     .await;
     let outcome = match &result {

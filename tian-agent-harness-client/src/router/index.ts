@@ -6,13 +6,13 @@ export const primaryNavigation = [
   { path: '/knowledge-base', label: '知识库' },
   { path: '/knowledge-chat', label: '知识库问答' },
   { path: '/wiki', label: 'Wiki 知识图谱' },
-  { path: '/agent-runs', label: '运行日志' },
 ]
 export const settingsNavigation = [
-  { path: '/mcp-settings', label: 'MCP 设置' },
-  { path: '/agent-presets', label: 'Skills / Prompt' },
-  { path: '/model-settings', label: '模型设置' },
-  { path: '/tool-settings', label: '配置中心' },
+  { path: '/tool-settings', label: '访问与工具凭据', component: () => import('../views/ToolSettingsView.vue') },
+  { path: '/model-settings', label: '模型设置', component: () => import('../views/ModelsView.vue') },
+  { path: '/mcp-settings', label: 'MCP 设置', component: () => import('../views/McpView.vue') },
+  { path: '/agent-presets', label: 'Skills / Prompt', component: () => import('../views/PresetsView.vue') },
+  { path: '/health', label: 'Java 服务状态', component: () => import('../views/HealthView.vue') },
 ]
 
 export const router = createRouter({
@@ -26,11 +26,7 @@ export const router = createRouter({
     { path: '/wiki', component: () => import('../views/WikiView.vue') },
     { path: '/agent-runs', component: () => import('../views/RunsView.vue') },
     { path: '/tasks', redirect: to => ({ path: '/agent-runs', query: to.query }) },
-    { path: '/mcp-settings', component: () => import('../views/McpView.vue') },
-    { path: '/agent-presets', component: () => import('../views/PresetsView.vue') },
-    { path: '/model-settings', component: () => import('../views/ModelsView.vue') },
-    { path: '/tool-settings', component: () => import('../views/ToolSettingsView.vue') },
-    { path: '/health', component: () => import('../views/HealthView.vue') },
+    ...settingsNavigation,
     { path: '/:pathMatch(.*)*', redirect: '/' },
   ],
 })

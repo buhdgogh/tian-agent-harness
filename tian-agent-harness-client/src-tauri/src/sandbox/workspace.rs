@@ -1,4 +1,4 @@
-use super::{ErrorCode, SandboxError, Workspace};
+use super::{ErrorCode, SandboxError, TextEdit, Workspace, changes::Journal};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Instant;
@@ -38,6 +38,7 @@ enum Action {
     Read,
     Write,
     Replace,
+    Delete,
     Test,
 }
 
@@ -67,6 +68,7 @@ impl WorkspaceCall {
             Action::Read => "workspace_read",
             Action::Write => "workspace_write",
             Action::Replace => "workspace_replace",
+            Action::Delete => "workspace_delete",
             Action::Test => "workspace_test",
         }
     }
@@ -81,6 +83,8 @@ impl WorkspaceCall {
         let test = matches!(self.request.action, Action::Test);
         json!({
             "operation": self.operation(),
+            "command": if test { self.request.text.as_deref() } else { None },
+            "truncated": reply["truncated"].as_bool().unwrap_or(false),
             "path": self.request.path,
             "ok": reply["ok"].as_bool().unwrap_or(false),
             "exitCode": reply["exitCode"].as_i64(),
@@ -95,6 +99,8 @@ impl WorkspaceCall {
         manager: &Workspace,
         id: &str,
         audit: &crate::audit::Audit,
+        app: &tauri::AppHandle,
+        journal: &Journal,
     ) -> Value {
         let start = Instant::now();
         audit.record_traced(
@@ -105,7 +111,7 @@ impl WorkspaceCall {
             None,
             Some(&self.run_id),
         );
-        let result = self.request.execute(manager, id).await;
+        let result = self.request.execute(manager, id, app, journal).await;
         let outcome = match &result {
             Ok(payload) if payload["ok"] == true => "ok",
             Ok(_) => "nonzero_exit",
@@ -134,12 +140,18 @@ impl Request {
         matches!(
             (self.role, self.action),
             (_, Action::List | Action::Read)
-                | (Role::Edit, Action::Write | Action::Replace)
+                | (Role::Edit, Action::Write | Action::Replace | Action::Delete)
                 | (Role::Test, Action::Test)
         )
     }
 
-    async fn execute(&self, manager: &Workspace, id: &str) -> Result<Value, SandboxError> {
+    async fn execute(
+        &self,
+        manager: &Workspace,
+        id: &str,
+        app: &tauri::AppHandle,
+        journal: &Journal,
+    ) -> Result<Value, SandboxError> {
         if !self.allowed() {
             return Err(SandboxError::new(
                 ErrorCode::InvalidCommand,
@@ -165,7 +177,9 @@ impl Request {
                 Ok(json!({"ok": true, "text": text, "truncated": clipped || result.truncated}))
             }
             Action::Write => {
-                manager.create_file(id, &self.path, text).await?;
+                manager
+                    .edit_approved(app, journal, id, &self.path, TextEdit::Create(text))
+                    .await?;
                 Ok(json!({"ok": true}))
             }
             Action::Replace => {
@@ -173,12 +187,27 @@ impl Request {
                     SandboxError::new(ErrorCode::InvalidCommand, "缺少替换文本。")
                 })?;
                 manager
-                    .replace_file(id, &self.path, text, replacement)
+                    .edit_approved(
+                        app,
+                        journal,
+                        id,
+                        &self.path,
+                        TextEdit::Replace {
+                            search: text,
+                            replacement,
+                        },
+                    )
+                    .await?;
+                Ok(json!({"ok": true}))
+            }
+            Action::Delete => {
+                manager
+                    .edit_approved(app, journal, id, &self.path, TextEdit::Delete)
                     .await?;
                 Ok(json!({"ok": true}))
             }
             Action::Test => {
-                let result = manager.exec_test(id, text).await?;
+                let result = manager.exec_approved(app, id, text, true).await?;
                 let (stdout, stdout_clipped) = bounded(&result.stdout, 6_000);
                 let (stderr, stderr_clipped) = bounded(&result.stderr, 6_000);
                 Ok(json!({

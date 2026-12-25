@@ -215,7 +215,7 @@ onMounted(loadCatalog)
             <option v-for="model in embeddings" :key="model.id" :value="model.id">{{ model.model }}</option>
           </select>
         </label>
-        <RouterLink v-if="!loading && !embeddings.length" to="/model-settings">去配置嵌入模型</RouterLink>
+        <RouterLink v-if="!loading && !embeddings.length" :to="{ query: { ...route.query, settings: 'model-settings' } }">去配置嵌入模型</RouterLink>
         <p v-if="creationError" class="error" role="alert">{{ creationError }}</p>
         <div class="row dialog-actions">
           <button type="button" :disabled="creating" @click="createDialog?.close()">取消</button>
