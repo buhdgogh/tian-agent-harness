@@ -76,6 +76,55 @@ def test_document_retrieval_wiki_evaluation_and_attachment_isolation(setup):
         assert client.delete(addr, headers=ALICE).status_code == 204
 
 
+def test_explicit_beijing_workspace_origin_is_used_for_save_and_retrieval(setup):
+    workspace = "https://llm-3x40yesn3p4vcgc7.cn-beijing.maas.aliyuncs.com"
+    base_url = workspace + "/compatible-mode/v1"
+    provider = {"id": "qwen-embedding", "protocol": "OPENAI_EMBEDDING", "baseUrl": base_url,
+                "model": "qwen3.7-text-embedding", "apiKey": "test-key"}
+    requests = []
+
+    def upstream(request):
+        requests.append(str(request.url))
+        assert str(request.url) == base_url + "/embeddings"
+        body = json.loads(request.content)
+        assert body["model"] == provider["model"]
+        return httpx.Response(200, json={"data": [
+            {"index": index, "embedding": [1.0, 0.0, 0.0]} for index, _ in enumerate(body["input"])
+        ]})
+
+    settings = setup.model_copy(update={
+        "model_allowed_origins": [*setup.model_allowed_origins, workspace],
+    })
+    with TestClient(create_app(settings, transport=httpx.MockTransport(upstream))) as client:
+        saved = configure(client, provider, actor=ADMIN)
+        assert saved["providers"][0]["baseUrl"] == base_url
+        created = client.post("/api/knowledge-base/spaces", headers=ADMIN,
+                              json={"name": "Qwen", "embeddingProviderId": provider["id"]})
+        assert created.status_code == 201, created.text
+        space = created.json()["id"]
+        upload = client.post("/api/knowledge-base/upload", headers=ADMIN, data={"spaceId": space},
+                             files={"file": ("note.txt", "workspace embedding retrieval example")})
+        assert upload.status_code == 202, upload.text
+        assert wait_task(client, upload.json()["taskId"])["status"] == "COMPLETED"
+        result = client.post("/api/knowledge-base/retrieve", headers=ADMIN,
+                             json={"spaceId": space, "question": "example"})
+        assert result.status_code == 200
+        assert result.json()["sources"][0]["denseScore"] > 0
+        assert len(requests) >= 3
+
+        for override in [
+            {"baseUrl": workspace.replace("https:", "http:") + "/compatible-mode/v1"},
+            {"baseUrl": workspace + ":8443/compatible-mode/v1"},
+            {"baseUrl": workspace + ".example.com/compatible-mode/v1"},
+            {"baseUrl": "https://nested." + workspace.removeprefix("https://") + "/compatible-mode/v1"},
+            {"baseUrl": "https://other-team.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"},
+        ]:
+            invalid = client.put("/api/model-providers", headers=ADMIN, json={
+                "version": saved["version"], "providers": [dict(provider, **override)],
+            })
+            assert invalid.status_code == 400, invalid.text
+
+
 def test_workflow_dependency_checkpoint_and_owner_isolation(setup):
     def upstream(request):
         system = json.loads(request.content)["messages"][0]["content"]

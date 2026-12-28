@@ -31,6 +31,35 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn default_workspaces_use_runtime_and_preserve_existing_directories() -> Result<(), SandboxError> {
+    let fixture = Fixture::new();
+    let directory = DefaultDirectory {
+        app_data: fixture.0.clone(),
+        account: "account".into(),
+        chat: "new-chat".into(),
+    };
+    let expected = fixture.0.join("runtime/agent-files/account/new-chat");
+    assert_eq!(directory.prepare()?, workspace_path(expected)?);
+
+    let legacy = fixture.0.join("agent-files/account/old-chat");
+    fs::create_dir_all(&legacy).map_err(io_error)?;
+    fs::write(legacy.join("notes.txt"), "previous work").map_err(io_error)?;
+    let previous = DefaultDirectory {
+        chat: "old-chat".into(),
+        ..directory
+    };
+    assert_eq!(previous.prepare()?, workspace_path(legacy.clone())?);
+    assert!(legacy.join("notes.txt").is_file());
+    assert!(
+        !fixture
+            .0
+            .join("runtime/agent-files/account/old-chat")
+            .exists()
+    );
+    Ok(())
+}
+
+#[test]
 fn paths_reject_windows_aliases_and_sensitive_metadata() {
     let fixture = Fixture::new();
     let root = fixture.workspace();
@@ -72,7 +101,7 @@ fn file_edits_preserve_existing_content_and_readonly_authorization() {
         let workspace = Workspace::default();
         let path = workspace_path(root.clone()).unwrap();
         // Seed an authorized live session to test the broker without launching a process.
-        *workspace.active.lock().await = Some(ActiveSandbox {
+        *workspace.state.active.lock().await = Some(ActiveSandbox {
             info: SandboxInfo {
                 id: "test".into(),
                 workspace_path: path.clone(),
@@ -108,14 +137,30 @@ fn file_edits_preserve_existing_content_and_readonly_authorization() {
             "changed\nkeep\n"
         );
         assert!(workspace.write_file("test", ".git", "bad").await.is_err());
-        let readonly = Workspace {
-            access: WorkspaceAccess {
-                write: false,
-                commands: false,
-            },
-            ..Default::default()
-        };
-        *readonly.active.lock().await = workspace.active.lock().await.clone();
+        let readonly = workspace.restricted_to(WorkspaceAccess {
+            write: false,
+            commands: false,
+        });
+        assert!(readonly.owns_binding("test").await);
+        assert!(readonly.read_file("test", "a.txt").await.is_ok());
+        let write_only = workspace.restricted_to(WorkspaceAccess {
+            write: true,
+            commands: false,
+        });
+        assert!(
+            write_only
+                .write_file("test", "new.txt", "allowed")
+                .await
+                .is_ok()
+        );
+        assert!(
+            write_only
+                .exec("test", "echo blocked".into())
+                .await
+                .is_err()
+        );
+        let restricted = readonly.restricted_to(WorkspaceAccess::default());
+        assert!(restricted.write_file("test", "x.txt", "bad").await.is_err());
         assert!(readonly.write_file("test", "x.txt", "bad").await.is_err());
         assert!(readonly.exec("test", "echo bad".into()).await.is_err());
     });

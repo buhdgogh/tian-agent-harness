@@ -56,9 +56,34 @@ class Settings(BaseSettings):
     oss_access_key_secret: SecretStr | None = None
     cors_origins: list[str] = ["http://localhost:3000", "http://127.0.0.1:3000"]
     model_allowed_origins: list[str] = [
-        "https://api.openai.com", "https://api.anthropic.com",
-        "https://dashscope.aliyuncs.com", "https://dashscope-intl.aliyuncs.com",
-        "https://dashscope-us.aliyuncs.com", "https://cn-hongkong.dashscope.aliyuncs.com",
+        "https://api.deepseek.com",
+        "https://api.openai.com",
+        "https://api.anthropic.com",
+        "https://dashscope.aliyuncs.com",
+        "https://dashscope-intl.aliyuncs.com",
+        "https://dashscope-us.aliyuncs.com",
+        "https://cn-hongkong.dashscope.aliyuncs.com",
+        "https://api.moonshot.cn",
+        "https://api.moonshot.ai",
+        "https://open.bigmodel.cn",
+        "https://api.z.ai",
+        "https://api.minimaxi.com",
+        "https://api.minimax.io",
+        "https://ark.cn-beijing.volces.com",
+        "https://api.siliconflow.cn",
+        "https://api-inference.modelscope.cn",
+        "https://qianfan.baidubce.com",
+        "https://api.hunyuan.cloud.tencent.com",
+        "https://generativelanguage.googleapis.com",
+        "https://api.x.ai",
+        "https://api.mistral.ai",
+        "https://api.groq.com",
+        "https://api.cohere.com",
+        "https://openrouter.ai",
+        "https://api.together.xyz",
+        "https://api.perplexity.ai",
+        "https://api.cerebras.ai",
+        "https://api.fireworks.ai",
     ]
     model_timeout: float = Field(default=60, gt=0)
     model_concurrency: int = Field(default=8, ge=1)

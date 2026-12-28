@@ -27,17 +27,29 @@ pub struct SandboxManager {
 }
 #[derive(Default)]
 pub(crate) struct Workspace {
+    state: Arc<WorkspaceState>,
+    access: WorkspaceAccess,
+}
+#[derive(Default)]
+struct WorkspaceState {
     workspace_task: Mutex<()>,
     selected: Mutex<Option<String>>,
     default_directory: OnceLock<DefaultDirectory>,
     active: Mutex<Option<ActiveSandbox>>,
-    access: WorkspaceAccess,
 }
 #[derive(Clone, Copy, serde::Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WorkspaceAccess {
     pub write: bool,
     pub commands: bool,
+}
+impl WorkspaceAccess {
+    pub(crate) fn restricted_to(self, limit: Self) -> Self {
+        Self {
+            write: self.write && limit.write,
+            commands: self.commands && limit.commands,
+        }
+    }
 }
 impl Default for WorkspaceAccess {
     fn default() -> Self {
@@ -54,8 +66,10 @@ struct DefaultDirectory {
 }
 impl DefaultDirectory {
     fn prepare(&self) -> Result<String, SandboxError> {
-        let mut directory = self.app_data.canonicalize().map_err(io_error)?;
-        for component in ["agent-files", self.account.as_str(), self.chat.as_str()] {
+        let app_data = self.app_data.canonicalize().map_err(io_error)?;
+        let account = self.account.as_str();
+        let chat = self.chat.as_str();
+        for component in [account, chat] {
             if component.is_empty()
                 || component.contains(['/', '\\', ':'])
                 || component == "."
@@ -63,13 +77,26 @@ impl DefaultDirectory {
             {
                 return Err(SandboxError::invalid_workspace("默认工作区标识无效。"));
             }
+        }
+        let legacy = ["agent-files", account, chat];
+        let current = ["runtime", "agent-files", account, chat];
+        let components: &[&str] = match std::fs::symlink_metadata(
+            app_data.join("agent-files").join(account).join(chat),
+        ) {
+            Ok(_) => &legacy,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => &current,
+            Err(e) => return Err(io_error(e)),
+        };
+        let mut directory = app_data;
+        for component in components {
             directory.push(component);
             match std::fs::create_dir(&directory) {
                 Ok(()) => (),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
                 Err(e) => return Err(io_error(e)),
             }
-            if is_link(&std::fs::symlink_metadata(&directory).map_err(io_error)?) {
+            let metadata = std::fs::symlink_metadata(&directory).map_err(io_error)?;
+            if !metadata.is_dir() || is_link(&metadata) {
                 return Err(path_error());
             }
         }
@@ -239,6 +266,7 @@ impl SandboxManager {
     ) -> Result<Arc<Workspace>, SandboxError> {
         let workspace = self.workspace(key).await?;
         workspace
+            .state
             .default_directory
             .get_or_init(|| DefaultDirectory {
                 app_data,
@@ -250,7 +278,7 @@ impl SandboxManager {
 
     pub(crate) async fn selected_workspace(&self, key: &str) -> Option<Arc<Workspace>> {
         let workspace = self.workspaces.lock().await.get(key).cloned()?;
-        let selected = workspace.selected.lock().await.is_some();
+        let selected = workspace.state.selected.lock().await.is_some();
         selected.then_some(workspace)
     }
 
@@ -273,6 +301,7 @@ impl SandboxManager {
     pub(crate) async fn workspace_directory(&self, key: &str) -> Option<String> {
         self.selected_workspace(key)
             .await?
+            .state
             .selected
             .lock()
             .await
@@ -290,9 +319,11 @@ impl SandboxManager {
             return Err(SandboxError::invalid_workspace("该请求已有独立执行沙箱。"));
         }
         let workspace = Arc::new(Workspace {
-            selected: Mutex::new(Some(directory)),
+            state: Arc::new(WorkspaceState {
+                selected: Mutex::new(Some(directory)),
+                ..Default::default()
+            }),
             access,
-            ..Default::default()
         });
         runs.insert(request_id.into(), workspace.clone());
         Ok(workspace)
@@ -322,17 +353,24 @@ impl SandboxManager {
 }
 
 impl Workspace {
+    pub(crate) fn restricted_to(&self, access: WorkspaceAccess) -> Self {
+        Self {
+            state: Arc::clone(&self.state),
+            access: self.access.restricted_to(access),
+        }
+    }
+
     pub(crate) fn lease(&self) -> Result<impl Drop + Send + '_, SandboxError> {
-        self.workspace_task.try_lock().map_err(|_| {
+        self.state.workspace_task.try_lock().map_err(|_| {
             SandboxError::new(ErrorCode::WorkspaceBusy, "当前会话的工作区任务正在执行。")
         })
     }
     pub(crate) async fn bind_directory(&self, selected: String) -> Result<String, SandboxError> {
-        let mut binding = self.active.lock().await;
+        let mut binding = self.state.active.lock().await;
         if let Some(old) = binding.take() {
             old.cancelled.store(true, Ordering::Release);
         }
-        *self.selected.lock().await = Some(selected.clone());
+        *self.state.selected.lock().await = Some(selected.clone());
         Ok(selected)
     }
     /// Prepare only an authorized directory binding; no process/profile is kept alive.
@@ -344,11 +382,12 @@ impl Workspace {
         if let Some(info) = self.current().await {
             return Ok(info);
         }
-        let selected = self.selected.lock().await.clone();
+        let selected = self.state.selected.lock().await.clone();
         match selected {
             Some(path) => self.create_authorized(path, false).await,
             None => {
                 let dir = self
+                    .state
                     .default_directory
                     .get()
                     .ok_or_else(|| SandboxError::invalid_workspace("请先选择工作区。"))?;
@@ -361,14 +400,15 @@ impl Workspace {
         path: String,
         default_workspace: bool,
     ) -> Result<SandboxInfo, SandboxError> {
-        let mut slot = self.active.lock().await;
+        let mut slot = self.state.active.lock().await;
         if slot.is_some() {
             return Err(SandboxError::new(
                 ErrorCode::AlreadyRunning,
                 "当前会话已有原生沙箱。",
             ));
         }
-        if (!default_workspace && self.selected.lock().await.as_deref() != Some(path.as_str()))
+        if (!default_workspace
+            && self.state.selected.lock().await.as_deref() != Some(path.as_str()))
             || workspace_path(PathBuf::from(&path))? != path
         {
             return Err(SandboxError::invalid_workspace(
@@ -396,10 +436,16 @@ impl Workspace {
         Ok(info)
     }
     pub async fn current(&self) -> Option<SandboxInfo> {
-        self.active.lock().await.as_ref().map(|s| s.info.clone())
+        self.state
+            .active
+            .lock()
+            .await
+            .as_ref()
+            .map(|s| s.info.clone())
     }
     pub(crate) async fn owns_binding(&self, id: &str) -> bool {
-        self.active
+        self.state
+            .active
             .lock()
             .await
             .as_ref()
@@ -407,21 +453,21 @@ impl Workspace {
     }
     #[cfg(test)]
     pub async fn stop(&self, id: &str) -> Result<(), SandboxError> {
-        let mut slot = self.active.lock().await;
+        let mut slot = self.state.active.lock().await;
         let item = active(&mut slot, id)?;
         item.cancelled.store(true, Ordering::Release);
         *slot = None;
         Ok(())
     }
     async fn shutdown(&self) -> Result<bool, SandboxError> {
-        let mut slot = self.active.lock().await;
+        let mut slot = self.state.active.lock().await;
         let removed = if let Some(item) = slot.take() {
             item.cancelled.store(true, Ordering::Release);
             true
         } else {
             false
         };
-        *self.selected.lock().await = None;
+        *self.state.selected.lock().await = None;
         Ok(removed)
     }
     pub(crate) async fn authorize(
@@ -431,7 +477,7 @@ impl Workspace {
         operation: changes::Operation<'_>,
     ) -> Result<(), SandboxError> {
         let root = {
-            let mut slot = self.active.lock().await;
+            let mut slot = self.state.active.lock().await;
             let item = active(&mut slot, id)?;
             if let changes::Operation::Write(path) | changes::Operation::Delete(path) = &operation {
                 scoped_path(Path::new(&item.info.workspace_path), path, true)?;
@@ -484,7 +530,7 @@ impl Workspace {
             ));
         }
         let (workspace_path, session_cancelled) = {
-            let mut slot = self.active.lock().await;
+            let mut slot = self.state.active.lock().await;
             let item = active(&mut slot, id)?;
             (item.info.workspace_path.clone(), item.cancelled.clone())
         };
@@ -517,7 +563,7 @@ impl Workspace {
         ))
     }
     pub async fn read_file(&self, id: &str, requested: &str) -> Result<ExecResult, SandboxError> {
-        let mut slot = self.active.lock().await;
+        let mut slot = self.state.active.lock().await;
         let item = active(&mut slot, id)?;
         let path = scoped_path(Path::new(&item.info.workspace_path), requested, false)?;
         let canonical = path.canonicalize().map_err(io_error)?;
@@ -578,7 +624,7 @@ impl Workspace {
         journal: Option<&changes::Journal>,
     ) -> Result<(), SandboxError> {
         self.require_write()?;
-        let mut slot = self.active.lock().await;
+        let mut slot = self.state.active.lock().await;
         let item = active(&mut slot, id)?;
         let root = Path::new(&item.info.workspace_path);
         // The same lock covers the Shell process and its ACL cleanup. No await while holding it.
@@ -731,7 +777,7 @@ impl Workspace {
         .await
     }
     pub async fn list(&self, id: &str, requested: &str) -> Result<Vec<FileEntry>, SandboxError> {
-        let mut slot = self.active.lock().await;
+        let mut slot = self.state.active.lock().await;
         let item = active(&mut slot, id)?;
         let root = Path::new(&item.info.workspace_path);
         let directory = scoped_path(root, requested, false)?;

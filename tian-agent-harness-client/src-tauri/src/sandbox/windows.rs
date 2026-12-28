@@ -923,7 +923,7 @@ fn stage_runtimes(
     for (tool, source) in runtime_paths(command) {
         let target = runtime_root.join(&tool);
         fs::create_dir(&target).map_err(super::io_error)?;
-        if tool == "python" || tool == "node" {
+        if matches!(tool.as_str(), "python" | "node") {
             // Python discovers Lib/DLLs relative to its image. Node is a standalone
             // image, with optional adjacent DLLs. No shared writable host files.
             for entry in fs::read_dir(&source).map_err(super::io_error)? {

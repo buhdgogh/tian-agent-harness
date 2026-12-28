@@ -8,6 +8,9 @@ const route = useRoute()
 const router = useRouter()
 const sidebarOpen = ref(true)
 const configItems = settingsNavigation.map(item => ({ ...item, view: defineAsyncComponent(item.component) }))
+const settingsGroups = [...new Set(configItems.map(item => item.group))].map(label => ({
+  label, items: configItems.filter(item => item.group === label),
+}))
 const modal = ref<HTMLDialogElement>()
 const settingsButton = ref<HTMLButtonElement>()
 const activeSetting = computed(() => configItems.find(item => item.path.slice(1) === route.query.settings))
@@ -28,7 +31,18 @@ function closeSettings() {
   }
 }
 const settingsPage = computed(() => configItems.some(item => item.path === route.path))
-const pageLabel = computed(() => settingsPage.value ? '设置' : primaryNavigation.find(item => item.path === route.path)?.label || 'Agent 问答')
+const chatPage = computed(() => route.name === 'agent' || route.name === 'knowledge-chat')
+const knowledgePage = computed(() => ['/knowledge-base', '/knowledge-chat', '/wiki'].includes(route.path))
+const pageLabel = computed(() => {
+  if (settingsPage.value) return '设置'
+  if (knowledgePage.value) return '知识库'
+  if (route.path === '/workspace') return '执行诊断'
+  if (route.path === '/agent-runs') return '运行日志'
+  return '会话'
+})
+function startConversation() {
+  void router.push({ path: '/agent', query: { new: '1' } })
+}
 const workspace = useWorkspaceStore()
 const sessions = useSessionStore()
 onMounted(() => { void workspace.check(); void sessions.load() })
@@ -48,15 +62,25 @@ onMounted(() => { void workspace.check(); void sessions.load() })
         <span class="wordmark-icon" aria-hidden="true">T</span>
         <span>Tian <small>Agent 工作台</small></span>
       </RouterLink>
-      <div id="desktop-session-actions"></div>
+      <button class="new-conversation" type="button" :disabled="!sessions.hydrated" @click="startConversation">
+        <span aria-hidden="true">＋</span> 新建会话
+      </button>
       <nav aria-label="功能导航" class="primary-nav">
-        <RouterLink v-for="item in primaryNavigation" :key="item.path" :to="item.path">{{ item.label }}</RouterLink>
+        <RouterLink v-for="item in primaryNavigation" :key="item.path" :to="item.path"
+          :class="{ 'is-selected': knowledgePage }">{{ item.label }}</RouterLink>
       </nav>
       <div id="desktop-session-list"></div>
+      <section v-if="$route.name !== 'agent'" class="recent-sessions" aria-label="最近会话">
+        <div class="row spread"><h2>最近会话</h2><RouterLink to="/agent">全部</RouterLink></div>
+        <RouterLink v-for="session in sessions.sessions.filter(item => !item.knowledgeOnly).slice(0, 8)"
+          :key="session.id" :to="{ path: '/agent', query: { sessionId: session.id } }" :title="session.title">
+          {{ session.title }}
+        </RouterLink>
+      </section>
       <button ref="settingsButton" type="button" class="settings-link" aria-haspopup="dialog"
         @click="selectSetting('/tool-settings')"><span aria-hidden="true">⚙</span> 设置</button>
     </aside>
-    <div class="app-main" :class="{ 'chat-main': $route.name === 'agent' || $route.name === 'knowledge-chat' }">
+    <div class="app-main" :class="{ 'chat-main': chatPage }">
       <nav v-if="settingsPage" class="settings-tabs" aria-label="设置分类">
         <RouterLink v-for="item in configItems" :key="item.path" :to="item.path">{{ item.label }}</RouterLink>
       </nav>
@@ -74,8 +98,11 @@ onMounted(() => { void workspace.check(); void sessions.load() })
       </header>
       <div class="settings-dialog-body">
         <nav class="settings-menu" aria-label="设置分类">
-          <button v-for="item in configItems" :key="item.path" type="button"
-            :aria-pressed="activeSetting?.path === item.path" @click="selectSetting(item.path)">{{ item.label }}</button>
+          <div v-for="group in settingsGroups" :key="group.label" class="settings-menu-group">
+            <span class="settings-menu-label">{{ group.label }}</span>
+            <button v-for="item in group.items" :key="item.path" type="button"
+              :aria-pressed="activeSetting?.path === item.path" @click="selectSetting(item.path)">{{ item.label }}</button>
+          </div>
         </nav>
         <div class="settings-content" :key="activeSetting?.path" tabindex="0">
           <component v-if="activeSetting" :is="activeSetting.view" :key="activeSetting.path"

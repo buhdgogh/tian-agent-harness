@@ -30,11 +30,41 @@ pub struct AgentRequest {
     skill_ids: Vec<String>,
     #[serde(default)]
     knowledge_only: bool,
+    #[serde(default)]
+    permission_mode: PermissionMode,
     target_workspace: Option<TargetWorkspace>,
     #[serde(default)]
     recent_requests: Vec<String>,
     #[serde(default)]
     recent_messages: Vec<RecentMessage>,
+}
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum PermissionMode {
+    ViewOnly,
+    #[default]
+    WorkspaceWrite,
+    Full,
+    Review,
+}
+
+impl PermissionMode {
+    fn access(self) -> WorkspaceAccess {
+        WorkspaceAccess {
+            write: matches!(self, Self::WorkspaceWrite | Self::Full),
+            commands: matches!(self, Self::Full),
+        }
+    }
+
+    fn guidance(self) -> Option<&'static str> {
+        match self {
+            Self::Review => Some(
+                "本轮请求是工作区代码审查。请只调用审查 Agent，浏览并读取相关代码，结合用户指定的范围检查问题，禁止修改文件或执行命令。请按严重程度给出可核实的问题、文件位置和建议。",
+            ),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -104,6 +134,7 @@ pub async fn run_agent(
     };
 
     let local = local_request(&request.message).map_err(AgentError::Java)?;
+    let access = request.permission_mode.access();
     let journal = if request.knowledge_only {
         None
     } else {
@@ -123,6 +154,13 @@ pub async fn run_agent(
     };
     if let Some(target) = &request.target_workspace {
         validate_request(&request).map_err(AgentError::Java)?;
+        if request.knowledge_only {
+            return Err(AgentError::Java(JavaError::new(
+                "workspace_required",
+                "请在 Agent 问答中执行工作区操作。",
+            )));
+        }
+        let access = access.restricted_to(target.access);
         let (abort, registration) = pending
             .register(&request.request_id)
             .await
@@ -131,8 +169,8 @@ pub async fn run_agent(
             request_id: request.request_id.clone(),
             chat_id: request.chat_id.clone(),
             path: None,
-            write: target.access.write,
-            commands: target.access.commands,
+            write: access.write,
+            commands: access.commands,
             container_id: None,
         };
         let mut trace = None;
@@ -149,7 +187,7 @@ pub async fn run_agent(
                 return Err(AgentError::Java(cancelled()));
             }
             let workspace = manager
-                .open_run_workspace(&request.request_id, directory, target.access)
+                .open_run_workspace(&request.request_id, directory, access)
                 .await
                 .map_err(AgentError::Sandbox)?;
             emit("thinking", json!({ "name": "准备本轮目标工作区" })).map_err(AgentError::Java)?;
@@ -166,10 +204,15 @@ pub async fn run_agent(
             }
             if let Some(operation) = local {
                 let _lease = workspace.lease().map_err(AgentError::Sandbox)?;
-                let (text, outcome) =
-                    execute_local(&workspace, &sandbox.id, operation, &app, journal.as_ref())
-                        .await
-                        .map_err(AgentError::Sandbox)?;
+                let (text, outcome) = execute_local_with_events(
+                    &workspace,
+                    &sandbox.id,
+                    operation,
+                    &app,
+                    journal.as_ref(),
+                    &emit,
+                )
+                .await?;
                 emit("route", json!({ "strategy": "SANDBOX" })).map_err(AgentError::Java)?;
                 emit("delta", json!({ "text": text })).map_err(AgentError::Java)?;
                 done =
@@ -283,17 +326,23 @@ pub async fn run_agent(
             )
             .map_err(AgentError::Java)?;
             let workspace =
-                workspace_for_chat(&app, &manager, &storage, &client, &request.chat_id).await?;
+                workspace_for_chat(&app, &manager, &storage, &client, &request.chat_id, access)
+                    .await?;
             let sandbox = workspace
                 .prepare_for_agent()
                 .await
                 .map_err(AgentError::Sandbox)?;
             emit("workspace_ready", json!(sandbox)).map_err(AgentError::Java)?;
             let _lease = workspace.lease().map_err(AgentError::Sandbox)?;
-            let (text, outcome) =
-                execute_local(&workspace, &sandbox.id, operation, &app, journal.as_ref())
-                    .await
-                    .map_err(AgentError::Sandbox)?;
+            let (text, outcome) = execute_local_with_events(
+                &workspace,
+                &sandbox.id,
+                operation,
+                &app,
+                journal.as_ref(),
+                &emit,
+            )
+            .await?;
             status = outcome;
             emit("delta", json!({ "text": text })).map_err(AgentError::Java)?;
             let status = if outcome == "ok" {
@@ -318,7 +367,7 @@ pub async fn run_agent(
     let workspace = if request.knowledge_only {
         None
     } else {
-        Some(workspace_for_chat(&app, &manager, &storage, &client, &request.chat_id).await?)
+        Some(workspace_for_chat(&app, &manager, &storage, &client, &request.chat_id, access).await?)
     };
     let workspace_device = if workspace.is_some() {
         Some(
@@ -385,9 +434,10 @@ async fn workspace_for_chat(
     storage: &Persistence,
     client: &JavaClient,
     id: &str,
+    access: WorkspaceAccess,
 ) -> Result<std::sync::Arc<Workspace>, AgentError> {
     if let Some(workspace) = manager.selected_workspace(id).await {
-        return Ok(workspace);
+        return Ok(std::sync::Arc::new(workspace.restricted_to(access)));
     }
     let directory = app.path().app_data_dir().map_err(|_| {
         AgentError::Sandbox(SandboxError::invalid_workspace(
@@ -401,6 +451,7 @@ async fn workspace_for_chat(
     manager
         .agent_workspace(id, directory, account)
         .await
+        .map(|workspace| std::sync::Arc::new(workspace.restricted_to(access)))
         .map_err(AgentError::Sandbox)
 }
 
@@ -443,7 +494,7 @@ fn cancelled() -> JavaError {
 }
 
 fn agent_payload(request: &AgentRequest, target: bool) -> Value {
-    let message = if target {
+    let mut message = if target {
         format!(
             "本轮使用单独授权的目标工作区。Windows 原生沙箱已绑定目标目录，请使用相对路径完成本轮文件操作或测试。\n{}",
             request.message
@@ -451,6 +502,11 @@ fn agent_payload(request: &AgentRequest, target: bool) -> Value {
     } else {
         request.message.clone()
     };
+    if !request.knowledge_only {
+        if let Some(guidance) = request.permission_mode.guidance() {
+            message = format!("{guidance}\n\n{message}");
+        }
+    }
     let recent = if target {
         Vec::new()
     } else {
@@ -489,7 +545,7 @@ fn forward_agent_event(
                 .unwrap_or("Java Agent 执行失败。"),
         )),
         "run" | "usage" | "route" | "task" | "thinking" | "tools" | "delta" | "done"
-        | "workspace_ready" | "workspace_receipt" => emit(event, data),
+        | "workspace_ready" | "workspace_tool" | "workspace_receipt" => emit(event, data),
         _ => Ok(()),
     }
 }
@@ -542,16 +598,12 @@ async fn approve_target(
         ));
     }
     scope.path = Some(directory.clone());
-    let mode = if target.access.write {
+    let mode = if scope.write {
         "读写，修改会同步到本机"
     } else {
         "只读"
     };
-    let commands = if target.access.commands {
-        "允许"
-    } else {
-        "禁止"
-    };
+    let commands = if scope.commands { "允许" } else { "禁止" };
     let approved = app.dialog().message(format!(
         "目标目录\n{directory}\n\n文件权限：{mode}\n运行命令：{commands}\n\n此授权仅用于本轮请求。"
     )).title("授权 Agent 使用目标工作区").buttons(MessageDialogButtons::OkCancelCustom("授权本轮".into(), "取消".into())).blocking_show();
@@ -618,13 +670,53 @@ pub(crate) fn local_request(message: &str) -> Result<Option<Local<'_>>, JavaErro
     Ok(None)
 }
 
-pub(crate) async fn execute_local(
+async fn execute_local_with_events(
     manager: &Workspace,
     id: &str,
     operation: Local<'_>,
     app: &AppHandle,
     journal: Option<&Journal>,
-) -> Result<(String, &'static str), SandboxError> {
+    emit: &impl Fn(&str, Value) -> Result<(), JavaError>,
+) -> Result<(String, &'static str), AgentError> {
+    let (name, path, command) = match &operation {
+        Local::Exec(command) => ("workspace_exec", "", Some(*command)),
+        Local::List(path) => ("workspace_list", *path, None),
+        Local::Read(path) => ("workspace_read", *path, None),
+        Local::Write(path, _) => ("workspace_write", *path, None),
+    };
+    let request = uuid::Uuid::new_v4().to_string();
+    let mut event =
+        json!({ "requestId": request, "operation": name, "path": path, "command": command });
+    emit("workspace_tool", event.clone()).map_err(AgentError::Java)?;
+    let result = execute_local(manager, id, operation, app, journal).await;
+    match &result {
+        Ok((_, outcome, command_result)) => {
+            event["ok"] = json!(*outcome == "ok");
+            if let Some(command_result) = command_result {
+                event["exitCode"] = json!(command_result.exit_code);
+                event["stdout"] = json!(command_result.stdout);
+                event["stderr"] = json!(command_result.stderr);
+                event["truncated"] = json!(command_result.truncated);
+            }
+        }
+        Err(error) => {
+            event["ok"] = json!(false);
+            event["error"] = json!(error.to_string());
+        }
+    }
+    emit("workspace_receipt", event).map_err(AgentError::Java)?;
+    result
+        .map(|(text, outcome, _)| (text, outcome))
+        .map_err(AgentError::Sandbox)
+}
+
+async fn execute_local(
+    manager: &Workspace,
+    id: &str,
+    operation: Local<'_>,
+    app: &AppHandle,
+    journal: Option<&Journal>,
+) -> Result<(String, &'static str, Option<crate::sandbox::ExecResult>), SandboxError> {
     match operation {
         Local::Exec(command) => {
             let result = manager.exec_approved(app, id, command, false).await?;
@@ -654,6 +746,7 @@ pub(crate) async fn execute_local(
                 } else {
                     "nonzero_exit"
                 },
+                Some(result),
             ))
         }
         Local::List(path) => {
@@ -667,7 +760,7 @@ pub(crate) async fn execute_local(
                     .collect::<Vec<_>>()
                     .join("\n")
             };
-            Ok((text, "ok"))
+            Ok((text, "ok", None))
         }
         Local::Read(path) => {
             let result = manager.read_file(id, path).await?;
@@ -678,7 +771,7 @@ pub(crate) async fn execute_local(
             } else {
                 result.stdout
             };
-            Ok((text, "ok"))
+            Ok((text, "ok", None))
         }
         Local::Write(path, content) => {
             let journal = journal
@@ -686,7 +779,7 @@ pub(crate) async fn execute_local(
             manager
                 .edit_approved(app, journal, id, path, TextEdit::Overwrite(content))
                 .await?;
-            Ok((format!("已写入：{path}"), "ok"))
+            Ok((format!("已写入：{path}"), "ok", None))
         }
     }
 }
@@ -774,6 +867,29 @@ mod tests {
             shared["recentMessages"]
         );
         assert_eq!(agent_payload(&request, true)["chatId"], "run-id");
+        Ok(())
+    }
+
+    #[test]
+    fn permission_modes_restrict_shell_and_writes_and_request_review()
+    -> Result<(), serde_json::Error> {
+        for (mode, write, commands) in [
+            ("viewOnly", false, false),
+            ("workspaceWrite", true, false),
+            ("full", true, true),
+            ("review", false, false),
+        ] {
+            let request: AgentRequest = serde_json::from_value(json!({
+                "requestId": "run", "chatId": "chat", "message": "检查当前项目",
+                "permissionMode": mode
+            }))?;
+            let access = request.permission_mode.access();
+            assert_eq!((access.write, access.commands), (write, commands));
+            let payload = agent_payload(&request, false);
+            let message = payload["message"].as_str().unwrap_or_default();
+            assert!(message.ends_with("检查当前项目"));
+            assert_eq!(message.contains("只调用审查 Agent"), mode == "review");
+        }
         Ok(())
     }
 

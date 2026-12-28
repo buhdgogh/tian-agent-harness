@@ -3,10 +3,13 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import * as api from '../api/workbench'
 import { errorText } from '../api/java'
 import PageHeading from '../components/PageHeading.vue'
+import { useRoute } from 'vue-router'
 import WikiNetwork from '../components/WikiNetwork.vue'
 
+const props = defineProps<{ embeddedSpaceId?: string }>()
 const spaces = ref<api.Space[]>([])
-const spaceId = ref('')
+const route = useRoute()
+const spaceId = ref(props.embeddedSpaceId || (typeof route.query.spaceId === 'string' ? route.query.spaceId : ''))
 const graph = ref<api.WikiGraph>({ nodes: [], edges: [] })
 const selectedId = ref('')
 const selected = ref<api.WikiPage | null>(null)
@@ -114,7 +117,7 @@ watch(spaceId, () => {
   task.value = undefined
   void load()
 })
-onMounted(loadSpaces)
+onMounted(() => { void (props.embeddedSpaceId ? load() : loadSpaces()) })
 onBeforeUnmount(() => {
   loadVersion++
   pickVersion++
@@ -124,12 +127,14 @@ onBeforeUnmount(() => {
 
 <template>
   <main class="page wiki-page">
-    <PageHeading title="Wiki 知识图谱" detail="查看 Wiki 页面之间的引用，点击节点可打开正文和来源。" />
+    <PageHeading v-if="!embeddedSpaceId" title="Wiki 知识图谱" detail="查看页面之间的引用，点击节点可打开正文和来源。">
+      <RouterLink class="button" :to="{ path: '/knowledge-base', query: { spaceId } }">返回知识库</RouterLink>
+    </PageHeading>
     <div class="stack">
       <div class="panel row">
-        <label class="field inline">知识库<select v-model="spaceId"><option value="">请选择知识库</option><option v-for="space in spaces" :key="space.id" :value="space.id">{{ space.name }}</option></select></label>
+        <label v-if="!embeddedSpaceId" class="field inline">知识库<select v-model="spaceId"><option value="">请选择知识库</option><option v-for="space in spaces" :key="space.id" :value="space.id">{{ space.name }}</option></select></label>
         <button type="button" class="primary" :disabled="!spaceId || busy" @click="compile">编译 Wiki</button>
-        <button type="button" :disabled="loading" @click="loadSpaces">重新加载</button>
+        <button type="button" :disabled="loading" @click="embeddedSpaceId ? load() : loadSpaces()">重新加载</button>
       </div>
       <div v-if="task" class="notice row" role="status">{{ api.taskText(task) }} <RouterLink :to="{ path: '/agent-runs', query: { taskId: task.id } }">查看编译记录</RouterLink></div>
       <p v-if="error" class="error" role="alert">{{ error }}</p>

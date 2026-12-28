@@ -1,3 +1,4 @@
+import { computed, shallowRef } from 'vue'
 import { javaCall } from './java'
 export { getDesktopAccess, saveDesktopAccess } from './java'
 
@@ -33,9 +34,14 @@ export type ToolCredential = 'mineru' | 'search'
 export type CredentialStatus = 'PERSONAL' | 'DEVELOPMENT' | 'UNCONFIGURED'
 
 export const getModelProviders = (): Promise<ModelSettings> => javaCall('models')
-export function saveModelProviders(settings: ModelSettingsUpdate): Promise<ModelSettings> {
+const savedModels = shallowRef<ModelSettings>()
+export const savedModelSettings = computed(() => savedModels.value)
+
+export async function saveModelProviders(settings: ModelSettingsUpdate): Promise<ModelSettings> {
   const providers = settings.providers.map(({ hasApiKey, ...provider }) => provider)
-  return javaCall('saveModels', { body: { ...settings, providers } })
+  const saved = await javaCall<ModelSettings>('saveModels', { body: { ...settings, providers } })
+  savedModels.value = saved
+  return saved
 }
 export const getAgentPresets = (collection: PresetCollection): Promise<AgentPreset[]> =>
   javaCall(collection === 'skills' ? 'skills' : 'prompts')

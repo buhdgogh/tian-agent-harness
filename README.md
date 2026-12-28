@@ -1,6 +1,14 @@
 # Tian Agent Harness 工作台
 
-Tian 是一个用于智能问答、任务编排和工具调用的 AI Agent 工作台。Agent 可以直接对话，也可以检索选定的知识库并带来源回答。知识库支持按主题导入资料和浏览 Wiki 图谱，内置的 `medical` 空间用于管理医疗资料。桌面端还支持在 Docker 工作区内执行命令和读写文件。
+Tian 是一个用于智能问答、任务编排和工具调用的 AI Agent 工作台。Agent 可以直接对话，也可以检索选定的知识库并带来源回答。知识库支持按主题导入资料和浏览 Wiki 图谱，内置的 `medical` 空间用于管理医疗资料。Windows 桌面端可在授权的工作区读写文件，并通过 AppContainer 沙箱运行命令。
+
+## Windows 桌面版 v0.1.1
+
+安装 Windows x64 版本后，在左下角「设置 → 服务连接」填写后端地址和访问令牌。常用地址为 Java 的 `http://127.0.0.1:8123/api/` 或 Python 的 `http://127.0.0.1:18080/api/`。 [GitHub 发版页面](https://github.com/buhdgogh/tian-ai-agent/releases/tag/v0.1.1)
+
+- 侧栏「知识库」直接进入问答，选库后即可提问。右上角可导入文件并跟踪逐文件索引进度，顶部可切换 Wiki。文档管理支持筛选、勾选和批量删除。
+- 输入框提供仅可查看、工作区内可修改、完全权限和帮我审查四种模式。Agent 回复中显示文件改动摘要、逐文件差异和实际测试结果，支持撤销本轮文件改动。
+- 设置将服务连接、模型、MCP、Skills 与 Prompt、服务状态分组。已保存模型和高级参数可按需展开。
 
 ## 工作台
 
@@ -8,7 +16,7 @@ Tian 是一个用于智能问答、任务编排和工具调用的 AI Agent 工�
 | --- | --- |
 | **知识库导入** | 创建通用或医疗空间，批量选择文件，查看异步解析和索引进度。同一空间内按文件 SHA-256 去重，删除空间时需输入当前账号名确认。 |
 | **Agent 问答** | 可选一个完整知识库空间。意图路由选择 ReAct 或 Planner–Executor–Reviewer 工作流，页面通过 SSE 展示回复、执行路径和工具调用。输入框右下角可为后续请求指定优先模型。 |
-| **桌面工作区** | 左侧按目录分组管理会话，支持直接聊天、按需写入默认目录，以及在同一工作区新建多个会话。文件读写和命令在 Docker 沙箱中执行。 |
+| **桌面工作区** | 左侧按目录分组管理会话，支持直接聊天、按需写入默认目录，以及在同一工作区新建多个会话。文件操作由 Rust 限定在授权目录，命令通过 Windows AppContainer 运行。 |
 | **Wiki 知识图谱** | 按空间读取完整解析 Markdown，分段提取实体、概念和综合页，生成带来源和引用的 Markdown。支持在图谱上查看相邻节点和页面正文。跨文档综合阶段遇到模型不可用时，可保留已提取的页面和引用。 |
 | **运行日志** | 按账号查看模型尝试与切换、工具调用、执行阶段、缓存命中与未命中、耗时、Token 和失败原因。 |
 | **模型设置** | 按账号配置 OpenAI 兼容或 Anthropic 接口，可设置 Base URL、模型名、API Key 和优先级。已有 DashScope 原生配置可继续管理。 |
@@ -23,7 +31,8 @@ Tian-Agent-Harness-main/
 ├── tian-agent-harness-frontend/        Web 工作台（Vue 3、Vite 4、TinyRobot、ECharts）
 ├── tian-agent-harness-client/          独立桌面端（Tauri 2、Rust、Vue 3、TypeScript、Pinia、SQLx）
 │   ├── src/                      桌面页面、路由和 Tauri 调用封装
-│   └── src-tauri/                Docker 沙箱、Java 客户端、SQLx 持久化和打包配置
+│   └── src-tauri/                Windows 沙箱、后端客户端、SQLx 持久化和打包配置
+├── tian-agent-harness-python/          Python FastAPI 后端
 ├── tian-agent-harness-eval/            Agent 与 RAG 评估
 └── tian-agent-harness-backend/         Java 21、Spring Boot 3.5、Spring AI 1.0
     ├── tian-agent-harness-api/         HTTP 和 MCP 请求、响应契约
@@ -35,7 +44,7 @@ Tian-Agent-Harness-main/
     └── docs/                     MySQL 初始化脚本、Docker Compose 和使用说明
 ```
 
-桌面端通过 Tauri command 调用 Rust。Rust 通过本地 HTTP 使用 Java 的 Agent、知识库、Wiki 和模型治理能力，通过 Bollard 单独管理 Docker 工作区。Spring Boot 独立启动。Java 不可用时，桌面端仍可查看已缓存的会话，以及通过 Docker 执行显式文件操作和命令。
+桌面端通过 Tauri command 调用 Rust。Rust 通过 HTTP 访问独立启动的 Java 或 Python 后端，并在 Windows 本机管理工作区。后端不可用时，仍可查看已缓存的会话和执行权限模式允许的显式本地操作。
 
 领域模块按业务划分，每个业务域按需组织 `adapter`、`model` 和 `service`。Java 的 MySQL 和 SQLite 数据源分别绑定 Mapper。桌面端通过 SQLx 管理自己的会话库。
 
@@ -71,7 +80,7 @@ mvn -v
 
 ## 本地启动
 
-使用 Web 或桌面端的 Java 功能时，先启动数据服务与后端。只使用桌面 Docker 工作区时，可以直接启动桌面端。
+使用 Web 或桌面端的模型与知识库功能时，先启动对应后端及其数据服务。只使用 Windows 桌面端的显式本地工作区操作时，可直接启动桌面端。
 
 ### 1. 准备 MySQL 和 Docker 依赖
 
@@ -135,21 +144,21 @@ npm run tauri dev
 
 桌面开发服务使用 `127.0.0.1:1420`，可与 Web 开发服务同时运行。桌面端默认探测 `http://127.0.0.1:8080/api/health`；本仓库的 Java 服务使用 `8123`，因此上例显式设置端口。
 
-在「配置中心 → 访问配置」可填写本机 Java 端口和访问令牌。保存后重启会恢复该配置。首次启动时也可以从进程环境读取 `TIAN_JAVA_PORT` 和 `TIAN_JAVA_TOKEN`。通过「Java 服务状态」可检查连接。 [桌面端说明](tian-agent-harness-client/README.md)
+在「设置 → 服务连接」填写后端地址和访问令牌。首次启动也可从进程环境读取 `TIAN_JAVA_URL`、`TIAN_JAVA_PORT` 和 `TIAN_JAVA_TOKEN`。通过「服务状态」检查连通性。 [桌面端说明](tian-agent-harness-client/README.md) · [Python 后端启动说明](tian-agent-harness-python/docs/backend.md)
 
 ### 桌面会话和工作区
 
 「Agent 问答」左侧按工作区分组。点击分组名称可以折叠或展开会话。
 
-- **新建对话**。直接开始聊天。文件任务会按需启动沙箱，文件写入当前会话的默认目录。Windows 上该目录位于 `%APPDATA%\com.tianaiagent.desktop\agent-files\<访问配置标识>\<会话 ID>`，回复会显示完整路径。
+- **新建对话**。直接开始聊天。文件任务会按需启动沙箱，文件写入当前会话的默认目录。Windows 上该目录位于 `%APPDATA%\com.tianaiagent.desktop\runtime\agent-files\<访问配置标识>\<会话 ID>`，回复会显示完整路径。
 - **添加工作区**。选择本机目录后创建分组及首个会话。点击分组旁的「＋」可在同一目录下新建独立会话。每个会话的绑定在选定后固定，各自使用沙箱和聊天记录，共用目录中的本机文件。
 - **本轮授权其他目录**。确认目标目录及权限后，Agent 在独立沙箱中执行，该授权仅用于当轮任务。
 
-Docker Desktop 需运行 Linux 容器。沙箱默认使用 `python:3.13-alpine`，按需拉取镜像。所选目录以读写方式挂载到 `/workspace`。容器根文件系统只读，容器内对挂载目录的写入会同步到本机。Agent 根据任务自动选择勘查、修改、测试和复核步骤。在聊天中也可直接输入 `/ls`、`/read 路径`、`/write 路径`（换行输入正文）或 `/exec pwd`。侧栏「工作区」提供独立的文件树和手动终端。
+Agent 根据任务自动选择勘查、修改、测试和复核步骤。原生文件工具按所选权限直接处理工作区。运行命令或测试时选择「完全权限」并确认，命令在新的 AppContainer 进程中运行，项目目录对该进程以只读方式开放。可使用 `/ls`、`/read 路径`、`/write 路径`（换行输入正文）或 `/exec echo hello`。
 
 ### 跨端历史和桌面存储
 
-使用同一 Java 服务和账号，在桌面端点击「同步历史」即可打开 Web 中的共享会话。继续对话时沿用原会话 ID 和知识库范围。普通 Agent 和知识库回复由 Java 写入共享历史，回到 Web 刷新对应会话即可查看。Docker 回执、目录绑定和授权保存在本机。
+使用同一 Java 服务和账号，在桌面端点击「同步历史」即可打开 Web 中的共享会话。继续对话时沿用原会话 ID 和知识库范围。普通 Agent 和知识库回复由 Java 写入共享历史，回到 Web 刷新对应会话即可查看。沙箱回执、目录绑定和授权保存在本机。
 
 桌面端默认使用 SQLx 和 SQLite，Windows 上的数据库为 `%APPDATA%\com.tianaiagent.desktop\workbench.sqlite3`。Java 离线时，仍能查看已缓存的会话列表和消息。也可先创建桌面专用 MySQL 数据库，在启动桌面应用的 PowerShell 中设置连接地址。
 
@@ -168,6 +177,7 @@ $env:TIAN_DESKTOP_MYSQL_URL = 'mysql://USER:PASSWORD@127.0.0.1:13306/tian_agent_
 | 目标 | 目录 | 命令 | 产物 |
 | --- | --- | --- | --- |
 | Web 静态文件 | `tian-agent-harness-frontend` | `npm run build` | `dist/`。部署时由 Web 服务器转发 `/api`，可参考 [Nginx 示例](tian-agent-harness-frontend/nginx.conf)。 |
+| Windows x64 安装包 | `tian-agent-harness-client` | `npm run tauri build -- --bundles nsis` | `src-tauri/target/release/bundle/nsis/*_x64-setup.exe`。 |
 | Windows 独立可执行文件 | `tian-agent-harness-client` | `npm run tauri build -- --no-bundle` | `src-tauri/target/release/tian-agent-harness-desktop.exe`。 |
 
 在项目根目录可直接启动已构建的桌面端。
@@ -176,7 +186,7 @@ $env:TIAN_DESKTOP_MYSQL_URL = 'mysql://USER:PASSWORD@127.0.0.1:13306/tian_agent_
 & .\tian-agent-harness-client\src-tauri\target\release\tian-agent-harness-desktop.exe
 ```
 
-独立 EXE 运行需要 WebView2。使用工作区功能的机器需要 Docker Desktop；使用 Java 功能的机器需要在本机运行 Spring Boot 服务，并配置对应的工作台令牌。EXE 不包含 Spring Boot 或 Docker。
+Windows 应用运行需要 WebView2，工作区命令使用系统 AppContainer。安装包包含桌面客户端，模型和知识库功能需单独连接后端。
 
 ## 配置模型和 MCP
 

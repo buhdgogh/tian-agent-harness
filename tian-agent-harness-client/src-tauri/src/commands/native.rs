@@ -132,7 +132,9 @@ pub async fn exec_in_sandbox(
         let workspace = manager.workspace(&workspace_id).await?;
         let binding = workspace.prepare_for_agent().await?;
         let _lease = workspace.lease()?;
-        workspace.exec_approved(&app, &binding.id, &cmd, false).await
+        workspace
+            .exec_approved(&app, &binding.id, &cmd, false)
+            .await
     }
     .await;
     let outcome = match &result {

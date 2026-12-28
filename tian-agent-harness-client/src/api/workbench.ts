@@ -4,7 +4,7 @@ import { parseContextBudget } from '../utils/contextBudget'
 
 export interface Space { id: string; name: string; medical: boolean; deleting?: boolean; embeddingModel?: string | null }
 export interface CreateSpace { name: string; medical: boolean; embeddingProviderId: string }
-export interface KnowledgeFile { id: string; name: string; size: number; status?: string; taskId?: string; error?: string }
+export interface KnowledgeFile { id: string; name: string; size?: number; status?: string; taskId?: string; error?: string }
 export interface DocumentMetadata { issuer: string; version: string; publishedAt: string; audience: string; documentType: string }
 export interface Evidence { id: string; source: string; excerpt: string }
 export interface KnowledgeSource { reference: string; source: string; excerpt: string }
@@ -43,6 +43,7 @@ export interface WorkspaceChanges {
 export const undoWorkspaceChanges = (taskId: string): Promise<void> =>
   invoke('undo_workspace_changes', { taskId })
 export interface WorkspaceReceipt {
+  requestId?: string
   command?: string | null
   truncated?: boolean
   operation: string
@@ -53,6 +54,16 @@ export interface WorkspaceReceipt {
   stderr: string | null
   error: string | null
 }
+export interface WorkspaceToolCall {
+  requestId: string
+  operation: string
+  path?: string
+  command?: string | null
+}
+export type ExecutionEntry =
+  | { kind: 'stage'; text: string }
+  | { kind: 'tool'; name: string; call?: WorkspaceToolCall; receiptIndex?: number }
+export type PermissionMode = 'viewOnly' | 'workspaceWrite' | 'full' | 'review'
 export interface WorkspaceAccess { write: boolean; commands: boolean }
 export interface WorkspaceTargetRequest { workspaceId?: string; access: WorkspaceAccess }
 export interface WorkspaceExecution extends WorkspaceAccess {
@@ -76,7 +87,9 @@ export interface ChatMessage {
   cleanupWarning?: string
   outcome?: ChatOutcome
   outcomeDetail?: string
+  elapsedMs?: number
   steps?: string[]
+  executionTimeline?: ExecutionEntry[]
   sources?: KnowledgeSource[]
   runId?: string
   taskId?: string
@@ -91,6 +104,7 @@ export interface ChatRequest {
   modelProviderId?: string
   skillIds: string[]
   knowledgeOnly?: boolean
+  permissionMode?: PermissionMode
   targetWorkspace?: WorkspaceTargetRequest
   recentRequests?: string[]
   recentMessages?: { role: 'user' | 'assistant'; content: string }[]
@@ -98,6 +112,7 @@ export interface ChatRequest {
 export type AgentEvent =
   | { event: 'workspace_ready'; data: import('./sandbox').SandboxInfo }
   | { event: 'workspace_changes'; data: WorkspaceChanges }
+  | { event: 'workspace_tool'; data: WorkspaceToolCall }
   | { event: 'workspace_receipt'; data: WorkspaceReceipt }
   | { event: 'target_workspace_ready'; data: WorkspaceExecution }
   | { event: 'workspace_cleanup_failed'; data: { message: string } }
@@ -188,10 +203,21 @@ export async function getSharedMessages(id: string, spaceId: string): Promise<Ch
 }
 export function newId(): string { return crypto.randomUUID() }
 export const getKnowledgeSpaces = (): Promise<Space[]> => javaCall('spaces')
+export interface RetrievalHit { title: string; text: string; documentId?: string }
+export async function retrieveKnowledge(spaceId: string, question: string): Promise<RetrievalHit[]> {
+  const result = await javaCall<{ sources: {
+    title?: string; fileName?: string; docId?: string; documentId?: string; text: string
+  }[] }>('retrieve', { body: { spaceId, question, topK: 5 } })
+  return result.sources.map(hit => ({
+    title: hit.fileName || hit.title || hit.documentId || hit.docId || '未命名资料',
+    documentId: hit.documentId || hit.docId,
+    text: hit.text,
+  }))
+}
 export const createKnowledgeSpace = (body: CreateSpace): Promise<Space> => javaCall('createSpace', { body })
 export const deleteKnowledgeSpace = (id: string, accountName: string): Promise<void> => javaCall('deleteSpace', { id, body: { accountName } })
 export const getKnowledgeFiles = (spaceId: string): Promise<KnowledgeFile[]> => javaCall('files', { spaceId })
-export async function uploadKnowledgeFile(spaceId: string, file: File, metadata?: DocumentMetadata): Promise<unknown> {
+export async function uploadKnowledgeFile(spaceId: string, file: File, metadata?: DocumentMetadata): Promise<{ taskId?: string }> {
   if (file.size > 12 * 1024 * 1024) throw new Error('桌面端单次上传最大为 12 MiB。')
   const bytes = Array.from(new Uint8Array(await file.arrayBuffer()))
   return javaCall('uploadFile', { spaceId, upload: { filename: file.name, bytes, metadata } })

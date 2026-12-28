@@ -223,7 +223,7 @@ Web 工作台的 Agent 问答、普通对话，以及独立桌面端的 Agent �
 
 如果设置了 `agent.models.providers`，使用显式提供商列表。否则优先使用已启用的 OpenCode 配置，其次沿用原有 DashScope 默认配置。
 
-自定义网关先在后端 `agent.models.allowed-user-origins` 中登记来源（`scheme://host[:port]`），用户再填写含 API 路径的 Base URL。该列表默认包含 DeepSeek、OpenAI 和阿里云百炼的公共地址。自定义列表时需保留部署允许使用的内置来源。默认配置保存在数据目录的 `model-settings` 下。启用工作台 MySQL 持久化后，个人模型配置及会话历史使用 MySQL，模型 API Key 的解密密钥仍保存在 `model-settings/storage.key`。详见 [MySQL 部署配置](docs/mysql/README.md)。
+自定义网关先在后端 `agent.models.allowed-user-origins` 中登记来源（`scheme://host[:port]`），用户再填写含 API 路径的 Base URL。该列表默认包含 DeepSeek、OpenAI、Anthropic、百炼、Kimi、智谱、MiniMax、火山方舟、硅基流动、Gemini 和 OpenRouter 等公共 API 来源。自定义列表时需保留部署允许使用的内置来源。默认配置保存在数据目录的 `model-settings` 下。启用工作台 MySQL 持久化后，个人模型配置及会话历史使用 MySQL，模型 API Key 的解密密钥仍保存在 `model-settings/storage.key`。详见 [MySQL 部署配置](docs/mysql/README.md)。
 
 平台默认模型可在运行目录的 `config/application.yml` 中配置 `agent.models.providers`，保存后重启后端。以下示例中的密钥需替换为自己的值，`base-url` 填到 API 前缀，程序会追加 `/chat/completions`。
 

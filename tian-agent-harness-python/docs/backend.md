@@ -39,7 +39,7 @@ python -m venv .venv
 Copy-Item .env.example .env
 ```
 
-在本地 `.env` 填入 `TIAN_ADMIN_TOKEN`，可使用当前客户端已有的管理员令牌。令牌至少包含 24 个可打印 ASCII 字符。需要不同账号时，用 `TIAN_USERS` 配置账号和令牌，每个令牌唯一。添加模型前，若使用自建或第三方网关，将其来源（协议、主机和端口）加入 `TIAN_MODEL_ALLOWED_ORIGINS`。
+在本地 `.env` 填入 `TIAN_ADMIN_TOKEN`，可使用当前客户端已有的管理员令牌。令牌至少包含 24 个可打印 ASCII 字符。需要不同账号时，用 `TIAN_USERS` 配置账号和令牌，每个令牌唯一。默认白名单包含 DeepSeek、OpenAI、Anthropic、百炼、Kimi、智谱、MiniMax、火山方舟、硅基流动、Gemini 和 OpenRouter 等公共 API 来源。自建网关可通过 `TIAN_MODEL_ALLOWED_ORIGINS` 配置。设置该变量会替换默认列表，配置时请保留仍需使用的来源。
 
 ```powershell
 .\.venv\Scripts\python.exe -m uvicorn tian_harness.app:create_app --factory --host 127.0.0.1 --port 18080

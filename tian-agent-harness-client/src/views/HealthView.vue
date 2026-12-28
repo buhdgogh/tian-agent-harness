@@ -1,10 +1,13 @@
 <script setup lang="ts">
 import { onMounted } from 'vue'
 import type { HealthStatus } from '../api/java'
+import PageHeading from '../components/PageHeading.vue'
+import { useSessionStore } from '../stores/sessions'
 import ServiceStatus from '../components/ServiceStatus.vue'
 import { useHealthStore } from '../stores/health'
 
 const store = useHealthStore()
+const sessions = useSessionStore()
 const labels: Record<HealthStatus, string> = {
   available: '可用',
   unavailable: '不可用',
@@ -15,37 +18,41 @@ onMounted(() => { void store.refresh() })
 </script>
 
 <template>
-  <main>
-    <header>
-      <h1>Tian Agent Harness 工作台</h1>
-      <p>桌面端 · 服务连接</p>
-    </header>
-
-    <section aria-labelledby="java-heading">
-      <div class="service-title">
-        <h2 id="java-heading">Java 服务</h2>
-        <button type="button" :disabled="store.pending" @click="store.refresh()">重新检测</button>
+  <main class="page stack settings-page">
+    <PageHeading title="服务状态">
+      <button type="button" :disabled="store.pending" @click="store.refresh()">重新检测</button>
+    </PageHeading>
+    <section class="panel stack" aria-labelledby="java-heading">
+      <div class="row spread">
+        <h2 id="java-heading">后端服务</h2>
+        <div role="status">
+          <span v-if="store.pending" class="muted">正在检测…</span>
+          <ServiceStatus v-else-if="store.health" :state="store.health.status">{{ labels[store.health.status] }}</ServiceStatus>
+        </div>
       </div>
-      <div role="status" aria-live="polite">
-        <p v-if="store.pending">正在检测…</p>
-        <template v-else-if="store.health">
-          <ServiceStatus :state="store.health.status">{{ labels[store.health.status] }}</ServiceStatus>
-          <p>{{ store.health.detail }}</p>
-          <p v-if="store.health.endpoint" class="endpoint"><code>{{ store.health.endpoint }}</code></p>
-        </template>
+      <p v-if="!store.pending && store.health?.status !== 'available' && store.health?.detail" class="muted">{{ store.health.detail }}</p>
+      <details v-if="store.health?.endpoint || store.health?.httpStatus != null" class="settings-disclosure settings-inline">
+        <summary class="settings-summary">连接详情</summary>
+        <dl class="diagnostic-list">
+          <template v-if="store.health?.endpoint"><dt>探测地址</dt><dd><code>{{ store.health.endpoint }}</code></dd></template>
+          <template v-if="store.health?.httpStatus != null"><dt>HTTP 状态</dt><dd>{{ store.health.httpStatus }}</dd></template>
+        </dl>
+      </details>
+    </section>
+    <section class="panel stack" aria-labelledby="storage-heading">
+      <div class="row spread">
+        <h2 id="storage-heading">桌面会话存储</h2>
+        <span v-if="sessions.backend" class="badge">{{ sessions.backend === 'mysql' ? 'MySQL' : '本机 SQLite' }}</span>
+        <span v-else class="muted">未连接</span>
       </div>
+      <p v-if="sessions.storageError" class="error" role="alert">{{ sessions.storageError }}</p>
+      <div v-if="sessions.storageError"><button type="button" :disabled="sessions.loading" @click="sessions.load">重试存储</button></div>
     </section>
   </main>
 </template>
 
 <style scoped>
-main { max-width: 42rem; margin: 0 auto; padding: 3rem 1.5rem; }
-h1 { margin: 0; font-size: 2rem; }
-p { margin: 0.625rem 0 0; color: #425569; }
-section { margin-top: 1.75rem; padding: 1.25rem; border: 1px solid #d6dfe8; border-radius: 0.75rem; background: #fff; }
-.service-title { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: 1rem; }
-h2 { margin: 0; font-size: 1.125rem; }
-button { padding: 0.45rem 0.75rem; color: #174778; background: #edf4fc; border: 1px solid #bed1e4; border-radius: 0.4rem; cursor: pointer; }
-button:disabled { opacity: 0.65; cursor: wait; }
-.endpoint { overflow-wrap: anywhere; }
+.diagnostic-list { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: .45rem .85rem; margin: .55rem 0 0; }
+.diagnostic-list dt { color: var(--muted); }
+.diagnostic-list dd { margin: 0; overflow-wrap: anywhere; }
 </style>

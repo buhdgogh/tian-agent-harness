@@ -1,5 +1,19 @@
 """Configure the FastAPI app and manage backend service lifecycles."""
 
+if __name__ == "__main__":
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    # Reuse the module entry point with user-site packages disabled.
+    raise SystemExit(subprocess.call(
+        [
+            sys.executable, "-s", "-m", "uvicorn", "tian_harness.app:create_app",
+            "--factory", "--host", "127.0.0.1", "--port", "18080", *sys.argv[1:],
+        ],
+        cwd=Path(__file__).resolve().parents[1],
+    ))
+
 import asyncio
 from contextlib import asynccontextmanager
 

@@ -14,7 +14,7 @@ const tools: { id: api.ToolCredential; title: string; label: string; detail: str
   { id: 'mineru', title: 'MinerU 文档解析', label: 'MinerU Token', detail: '未配置时可走本地 Tika 解析。' },
   { id: 'search', title: 'SearchAPI 网页搜索', label: 'SearchAPI Key', detail: '网页搜索使用当前账号配置的 Key。' },
 ]
-const labels: Record<api.CredentialStatus, string> = { PERSONAL: '个人凭据已保存', DEVELOPMENT: '开发配置', UNCONFIGURED: '未配置' }
+const labels: Record<api.CredentialStatus, string> = { PERSONAL: '已配置', DEVELOPMENT: '开发配置', UNCONFIGURED: '未配置' }
 const status = ref<Record<api.ToolCredential, api.CredentialStatus>>()
 const inputs = reactive({ mineru: '', search: '' })
 const baseUrl = ref('http://127.0.0.1:8080/api/')
@@ -97,35 +97,49 @@ onMounted(load)
 </script>
 
 <template>
-  <main class="page stack">
-    <PageHeading title="配置中心" detail="管理可选工具凭据与桌面访问配置。"><button type="button" @click="load">重新加载</button></PageHeading>
-    <div class="columns">
-      <form v-for="tool in tools" :key="tool.id" class="panel form-stack" @submit.prevent="update(tool.id, false)">
-        <div class="row spread"><h2>{{ tool.title }}</h2><span v-if="status" class="badge">{{ labels[status[tool.id]] }}</span></div>
-        <p class="muted">{{ tool.detail }}</p>
-        <label class="field">{{ tool.label }}<input v-model="inputs[tool.id]" type="password" autocomplete="off" required /></label>
-        <div class="row">
-          <button type="submit" class="primary" :disabled="saving || !status || !inputs[tool.id].trim()">保存</button>
-          <button v-if="status?.[tool.id] === 'PERSONAL'" type="button" @click="update(tool.id, true)">清除</button>
-        </div>
-      </form>
-    </div>
-    <p v-if="toolError" class="error" role="alert">{{ toolError }}</p><p v-if="notice" class="notice" role="status">{{ notice }}</p>
-    <section class="panel row spread" aria-label="桌面数据存储">
-      <strong>桌面数据存储</strong>
-      <span v-if="sessions.backend" class="badge">{{ sessions.backend === 'mysql' ? 'MySQL' : '本机 SQLite' }}</span>
-      <span v-else class="muted">会话库待连接</span>
-    </section>
-    <form class="panel form-stack" @submit.prevent="saveAccess">
-      <div class="row spread"><h2>访问配置</h2><RouterLink :to="embedded ? { query: { ...$route.query, settings: 'health' } } : '/health'">查看实际服务状态</RouterLink></div>
-      <p class="muted">连接本机或远程 Java 服务，支持 HTTP/HTTPS。此设置保存在本机，重启后自动恢复。</p>
-      <div class="form-grid">
-        <label class="field">Java 服务地址<input v-model.trim="baseUrl" type="url" maxlength="2048" required placeholder="https://agent.example.com/api" /></label>
-        <label class="field">访问令牌<input v-model="token" type="password" autocomplete="off" :disabled="clearToken" :placeholder="hasToken ? '已配置令牌' : '输入 Java 访问令牌'" /></label>
+  <main class="page stack settings-page">
+    <PageHeading title="服务连接">
+      <RouterLink class="button" :to="embedded ? { query: { ...$route.query, settings: 'health' } } : '/health'">查看服务状态</RouterLink>
+    </PageHeading>
+    <form class="panel form-stack" aria-label="服务连接" @submit.prevent="saveAccess">
+      <label class="field">
+        服务地址
+        <input v-model.trim="baseUrl" type="url" maxlength="2048" required aria-describedby="service-address-hint" placeholder="https://agent.example.com/api" />
+        <small id="service-address-hint" class="muted">支持本机或远程 HTTP/HTTPS 地址，自动补齐 /api。</small>
+      </label>
+      <label class="field">
+        访问令牌
+        <input v-model="token" type="password" autocomplete="off" :disabled="clearToken"
+          :placeholder="hasToken ? '已保存，留空保留当前令牌' : '按服务要求填写'" />
+      </label>
+      <label v-if="hasToken" class="field inline"><input v-model="clearToken" type="checkbox" />清除已保存的令牌</label>
+      <p v-if="accessError" class="error" role="alert">{{ accessError }}</p>
+      <div class="settings-actions">
+        <span v-if="accessNotice" class="notice" role="status">{{ accessNotice }}</span>
+        <button type="submit" class="primary settings-save" :disabled="savingAccess">保存连接</button>
       </div>
-      <p class="muted">可填写域名或 IP 地址，支持端口和反向代理路径；末尾未包含 /api 时会自动补齐。</p>
-      <label v-if="hasToken" class="field inline"><input v-model="clearToken" type="checkbox" />清除令牌</label>
-      <p v-if="accessError" class="error" role="alert">{{ accessError }}</p><div class="row"><button type="submit" class="primary" :disabled="savingAccess">保存访问配置</button><span v-if="accessNotice" class="notice" role="status">{{ accessNotice }}</span></div>
     </form>
+    <section class="stack" aria-label="可选工具凭据">
+      <div class="row spread">
+        <h2>可选工具凭据</h2>
+        <button v-if="toolError || accessError" type="button" @click="load">重试加载</button>
+      </div>
+      <p v-if="toolError" class="error" role="alert">{{ toolError }}</p>
+      <p v-if="notice" class="notice" role="status">{{ notice }}</p>
+      <details v-for="tool in tools" :key="tool.id" class="panel settings-disclosure">
+        <summary class="settings-summary">
+          <strong class="settings-summary-text">{{ tool.title }}</strong>
+          <span v-if="status" class="badge" :data-neutral="status[tool.id] === 'UNCONFIGURED'">{{ labels[status[tool.id]] }}</span>
+        </summary>
+        <form class="form-stack settings-detail" @submit.prevent="update(tool.id, false)">
+          <p class="muted">{{ tool.detail }}</p>
+          <label class="field">{{ tool.label }}<input v-model="inputs[tool.id]" type="password" autocomplete="off" required /></label>
+          <div class="settings-actions">
+            <button v-if="status?.[tool.id] === 'PERSONAL'" type="button" :disabled="saving" @click="update(tool.id, true)">清除</button>
+            <button type="submit" class="primary settings-save" :disabled="saving || !status || !inputs[tool.id].trim()">保存凭据</button>
+          </div>
+        </form>
+      </details>
+    </section>
   </main>
 </template>

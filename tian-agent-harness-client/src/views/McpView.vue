@@ -68,14 +68,20 @@ onMounted(load)
 </script>
 
 <template>
-  <main class="page stack">
-    <PageHeading title="MCP 设置" detail="维护远程端点并选择每个服务允许使用的工具。">
-      <div class="row"><button type="button" @click="load">重新加载</button><button type="button" class="primary" @click="add">导入服务</button></div>
+  <main class="page stack settings-page">
+    <PageHeading title="MCP 服务">
+      <button type="button" class="primary" @click="add">＋ 导入服务</button>
     </PageHeading>
-    <p v-if="loadError" class="error" role="alert">{{ loadError }}</p><p v-else-if="!rows.length" class="empty">暂无 MCP 服务。</p>
-    <details v-for="row in rows" :key="row.key" :id="'mcp-draft-' + row.key" class="panel" :open="!row.id">
-      <summary>{{ row.url || '新 MCP 服务' }} <span class="badge">{{ row.enabled ? '启用' : '停用' }}</span></summary>
-      <form class="form-stack" @submit.prevent="save(row)">
+    <div v-if="loadError" class="row spread"><p class="error" role="alert">{{ loadError }}</p><button type="button" @click="load">重新加载</button></div><p v-else-if="!rows.length" class="empty panel">暂无 MCP 服务。</p>
+    <details v-for="row in rows" :key="row.key" :id="'mcp-draft-' + row.key" class="panel settings-disclosure" :open="!row.id">
+      <summary class="settings-summary">
+        <span class="settings-summary-text">
+          <strong>{{ row.url || '新 MCP 服务' }}</strong>
+          <small v-if="row.id" class="muted">授权 {{ row.tools.filter(tool => tool.enabled).length }} 项工具</small>
+        </span>
+        <span class="badge" :data-neutral="!row.enabled || !row.id">{{ !row.id ? '未保存' : row.enabled ? '已启用' : '已停用' }}</span>
+      </summary>
+      <form class="form-stack settings-detail" @submit.prevent="save(row)">
         <div class="form-grid">
           <label class="field">MCP 端点<input v-model.trim="row.url" type="url" placeholder="https://example.com/mcp" required /></label>
           <label class="field">Bearer Token<input v-model="row.token" type="password" autocomplete="off" :disabled="row.clearToken" :placeholder="row.hasToken ? 'Token 已保存' : '可选'" /></label>
@@ -85,14 +91,17 @@ onMounted(load)
           <label v-if="row.hasToken" class="field inline"><input v-model="row.clearToken" type="checkbox" />清除 Token</label>
           <button type="button" :disabled="!row.url" @click="discover(row)">预览工具</button>
         </div>
-        <fieldset v-if="row.tools.length" class="stack">
+        <fieldset v-if="row.tools.length" class="settings-tool-list stack">
           <legend>工具授权</legend>
           <label v-for="tool in row.tools" :key="tool.name" class="field inline">
-            <input v-model="tool.enabled" type="checkbox" /><span><strong>{{ tool.name }}</strong> · {{ tool.description }}</span>
+            <input v-model="tool.enabled" type="checkbox" /><span><strong>{{ tool.name }}</strong><small v-if="tool.description" class="muted">{{ tool.description }}</small></span>
           </label>
         </fieldset>
-        <div class="row"><button type="submit" class="primary">保存</button><button type="button" class="danger" @click="remove(row)">{{ row.id ? '删除配置' : '取消' }}</button></div>
-        <p v-if="row.note" class="notice" role="status">{{ row.note }}</p>
+        <div class="settings-actions">
+          <span v-if="row.note" class="notice" role="status">{{ row.note }}</span>
+          <button type="button" :class="{ danger: row.id }" @click="remove(row)">{{ row.id ? '删除配置' : '取消' }}</button>
+          <button type="submit" class="primary settings-save">保存</button>
+        </div>
         <p v-if="row.error" class="error" role="alert">{{ row.error }}</p>
       </form>
     </details>

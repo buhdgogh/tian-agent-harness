@@ -408,6 +408,8 @@ mod tests {
         let modified = directory.0.join("modified.txt");
         let created = directory.0.join("created.txt");
         let deleted = directory.0.join("deleted.txt");
+        fs::write(directory.0.join("untouched.txt"), "other local work").map_err(io_error)?;
+        assert_eq!(journal.review()?["files"], serde_json::json!([]));
         fs::write(&modified, "user edit\r\n").map_err(io_error)?;
         fs::write(&deleted, "untracked").map_err(io_error)?;
         journal.edit(
@@ -435,6 +437,12 @@ mod tests {
             review["files"][0]["diff"]
                 .as_str()
                 .is_some_and(|diff| diff.contains("+agent"))
+        );
+        assert_eq!(review["files"][1]["kind"], "added");
+        assert!(
+            review["files"][1]["diff"]
+                .as_str()
+                .is_some_and(|diff| diff.contains("+new"))
         );
         assert_eq!(review["files"][2]["kind"], "deleted");
 

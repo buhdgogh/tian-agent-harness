@@ -73,6 +73,15 @@ impl WorkspaceCall {
         }
     }
 
+    pub fn tool_started(&self) -> Value {
+        json!({
+            "requestId": self.request.request_id,
+            "operation": self.operation(),
+            "path": self.request.path,
+            "command": if matches!(self.request.action, Action::Test) { self.request.text.as_deref() } else { None },
+        })
+    }
+
     pub fn receipt(&self, reply: &Value) -> Value {
         let excerpt = |field: &str| {
             reply[field]
@@ -82,6 +91,7 @@ impl WorkspaceCall {
         };
         let test = matches!(self.request.action, Action::Test);
         json!({
+            "requestId": self.request.request_id,
             "operation": self.operation(),
             "command": if test { self.request.text.as_deref() } else { None },
             "truncated": reply["truncated"].as_bool().unwrap_or(false),

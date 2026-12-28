@@ -46,12 +46,14 @@ export function reconcileHistory(cached: ChatMessage[], received: ChatMessage[])
         taskId: localAnswer.taskId,
         workspace: localAnswer.workspace,
         receipts: localAnswer.receipts,
+        executionTimeline: localAnswer.executionTimeline,
         changes: localAnswer.changes,
         targetWorkspace: localAnswer.targetWorkspace,
         outputDirectory: localAnswer.outputDirectory,
         cleanupWarning: localAnswer.cleanupWarning,
         outcome: localAnswer.outcome || serverAnswer.outcome,
         outcomeDetail: localAnswer.outcomeDetail,
+        elapsedMs: localAnswer.elapsedMs,
       })
     } else if (!serverAnswer && localAnswer && !localAnswer.serverHistory) {
       serverTurn.push(localAnswer)

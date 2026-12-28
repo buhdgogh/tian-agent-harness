@@ -538,7 +538,8 @@ impl JavaClient {
                                     match startup {
                                         Ok(info) => {
                                             sandbox_id = Some(info.id.clone());
-                                            let workspace_path = serde_json::json!(&info)["workspacePath"].clone();
+                                            let workspace_path =
+                                                serde_json::json!(&info)["workspacePath"].clone();
                                             emit("workspace_ready", serde_json::json!(info))?;
                                             serde_json::json!({ "ok": true, "workspacePath": workspace_path })
                                         }
@@ -554,14 +555,15 @@ impl JavaClient {
                                             "Java 服务尚未完成沙箱授权握手，请更新并重启后端。",
                                         )
                                     })?;
-                                    emit(
-                                        "tools",
-                                        serde_json::json!({ "names": [call.operation()] }),
-                                    )?;
-                                    let (app, journal) = execution.ok_or_else(|| JavaError::new(
-                                        "workspace_protocol", "工作区操作缺少本地授权上下文。",
-                                    ))?;
-                                    let result = call.execute(manager, id, audit, app, journal).await;
+                                    emit("workspace_tool", call.tool_started())?;
+                                    let (app, journal) = execution.ok_or_else(|| {
+                                        JavaError::new(
+                                            "workspace_protocol",
+                                            "工作区操作缺少本地授权上下文。",
+                                        )
+                                    })?;
+                                    let result =
+                                        call.execute(manager, id, audit, app, journal).await;
                                     emit("workspace_receipt", call.receipt(&result))?;
                                     result
                                 };

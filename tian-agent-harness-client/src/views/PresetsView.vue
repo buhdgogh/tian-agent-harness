@@ -58,24 +58,32 @@ onMounted(() => load(collection.value))
 </script>
 
 <template>
-  <main class="page stack">
-    <PageHeading title="Skills 与 Prompt 模板" detail="维护 Agent 可选择的技能和可插入的提示模板。">
-      <button type="button" class="primary" @click="add">{{ collection === 'skills' ? '添加 Skill' : '添加 Prompt 模板' }}</button>
-    </PageHeading>
-    <div class="tabs" aria-label="配置分类">
-      <button v-for="tab in tabs" :key="tab.id" type="button" :aria-pressed="tab.id === collection" @click="load(tab.id)">{{ tab.label }}</button>
+  <main class="page stack settings-page">
+    <PageHeading title="Skills 与 Prompt" />
+    <div class="row spread">
+      <div class="tabs settings-segments" aria-label="配置分类">
+        <button v-for="tab in tabs" :key="tab.id" type="button" :aria-pressed="tab.id === collection" @click="load(tab.id)">{{ tab.label }}</button>
+      </div>
+      <button type="button" class="primary" @click="add">＋ {{ collection === 'skills' ? '添加 Skill' : '添加 Prompt' }}</button>
     </div>
-    <p v-if="error" class="error" role="alert">{{ error }}</p><p v-else-if="!rows.length" class="empty">当前分类暂无配置。</p>
-    <details v-for="row in rows" :key="row.key" :id="'preset-draft-' + row.key" class="panel" :open="!row.id">
-      <summary>{{ row.name || '新配置' }} <span class="badge">{{ row.enabled ? '启用' : '停用' }}</span></summary>
-      <form class="form-stack" @submit.prevent="save(row)">
+    <p v-if="error" class="error" role="alert">{{ error }}</p><p v-else-if="!rows.length" class="empty panel">当前分类暂无配置。</p>
+    <details v-for="row in rows" :key="row.key" :id="'preset-draft-' + row.key" class="panel settings-disclosure" :open="!row.id">
+      <summary class="settings-summary">
+        <span class="settings-summary-text">
+          <strong>{{ row.name || (collection === 'skills' ? '新 Skill' : '新 Prompt') }}</strong>
+          <small v-if="row.description" class="muted">{{ row.description }}</small>
+        </span>
+        <span class="badge" :data-neutral="!row.enabled || !row.id">{{ !row.id ? '未保存' : row.enabled ? '已启用' : '已停用' }}</span>
+      </summary>
+      <form class="form-stack settings-detail" @submit.prevent="save(row)">
         <label class="field">名称<input v-model.trim="row.name" required maxlength="80" /></label>
         <label class="field">简介<input v-model.trim="row.description" /></label>
         <label class="field">{{ collection === 'skills' ? 'Skill 指令' : '模板正文' }}<textarea v-model="row.content" required rows="5" /></label>
         <label class="field inline"><input v-model="row.enabled" type="checkbox" />启用</label>
-        <div class="row">
-          <button type="submit" class="primary">保存</button><button type="button" class="danger" @click="remove(row)">{{ row.id ? '删除配置' : '取消' }}</button>
+        <div class="settings-actions">
           <span v-if="row.note" class="notice" role="status">{{ row.note }}</span>
+          <button type="button" :class="{ danger: row.id }" @click="remove(row)">{{ row.id ? '删除配置' : '取消' }}</button>
+          <button type="submit" class="primary settings-save">保存</button>
         </div>
       </form>
     </details>

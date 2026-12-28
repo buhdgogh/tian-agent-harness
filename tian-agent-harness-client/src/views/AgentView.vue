@@ -1,19 +1,23 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import * as api from '../api/workbench'
 import { errorCode, errorText } from '../api/java'
-import { getAgentPresets, getModelProviders, type AgentPreset } from '../api/settings'
+import { getAgentPresets, getModelProviders, savedModelSettings, type AgentPreset, type ModelSettings } from '../api/settings'
 import { useSessionStore } from '../stores/sessions'
 import { useWorkspaceStore } from '../stores/workspace'
 import MarkdownMessage from '../components/MarkdownMessage.vue'
 import ModelUsage from '../components/ModelUsage.vue'
+import KnowledgeImport from '../components/KnowledgeImport.vue'
+import WorkspaceChangesCard from '../components/WorkspaceChangesCard.vue'
 import SessionAttachments from '../components/SessionAttachments.vue'
 import RunsView from './RunsView.vue'
 import { conversationContext } from '../utils/conversationContext'
 
+const WikiView = defineAsyncComponent(() => import('./WikiView.vue'))
 const props = defineProps<{ knowledgeOnly?: boolean }>()
 const route = useRoute()
+const router = useRouter()
 const sessions = useSessionStore()
 const workspace = useWorkspaceStore()
 const spaces = ref<api.Space[]>([])
@@ -26,7 +30,17 @@ const modelId = ref('')
 const skillIds = ref<string[]>([])
 const composer = ref<HTMLTextAreaElement>()
 const messageList = ref<HTMLDivElement>()
+const followingLatest = ref(true)
 const draft = ref('')
+const permissionMode = ref<api.PermissionMode>('workspaceWrite')
+const permissionModes = [
+  { value: 'viewOnly', label: '仅可查看', description: '只允许浏览目录和读取文件' },
+  { value: 'workspaceWrite', label: '工作区内可修改', description: '可以通过文件工具改动工作区，不能运行命令' },
+  { value: 'full', label: '完全权限', description: '可以修改工作区，并经确认在沙箱中运行命令和测试' },
+  { value: 'review', label: '帮我审查', description: '只读检查相关代码并给出审查意见' },
+] satisfies { value: api.PermissionMode; label: string; description: string }[]
+const allowsWrite = computed(() => permissionMode.value === 'workspaceWrite' || permissionMode.value === 'full')
+const allowsCommands = computed(() => permissionMode.value === 'full')
 const notice = ref('')
 const undoing = ref('')
 async function undoChanges(item: api.ChatMessage) {
@@ -49,7 +63,6 @@ async function undoChanges(item: api.ChatMessage) {
 const attachments = ref<InstanceType<typeof SessionAttachments>>()
 const javaNotice = ref('')
 const loadingJava = ref(false)
-const creatingWorkspaceChat = ref(false)
 const collapsedGroups = ref(new Set<string>())
 const activeRun = computed(() => sessions.runs.get(chatId.value))
 const busy = computed(() => Boolean(activeRun.value))
@@ -62,8 +75,49 @@ let composerObserver: ResizeObserver | undefined
 let autoSelectHistory = true
 const targetDialog = ref<{ workspaceId: string; write: boolean; commands: boolean; inferred: string } | null>(null)
 const workspaceToolLabels: Record<string, string> = {
-  workspace_list: '浏览目录', workspace_read: '读取文件', workspace_write: '创建文件',
+  workspace_exec: '执行命令', workspace_list: '浏览目录', workspace_read: '读取文件', workspace_write: '创建文件',
   workspace_replace: '修改文件', workspace_delete: '删除文件', workspace_test: '运行测试',
+}
+
+const mirroredWorkspaceTools = new Set(['LIST', 'READ', 'WRITE', 'REPLACE', 'DELETE', 'TEST'])
+const toolAudit = ref<Record<string, api.RunEvent[]>>({})
+const fetchingAudit = new Set<string>()
+
+function appendStage(message: api.ChatMessage, text: string) {
+  const entries = message.executionTimeline ??= []
+  const last = entries.at(-1)
+  if (last?.kind === 'stage' && last.text === text) return
+  entries.push({ kind: 'stage', text })
+  const steps = message.steps ??= []
+  steps.push(text)
+}
+
+function executionEntries(message: api.ChatMessage): api.ExecutionEntry[] {
+  return message.executionTimeline ?? [
+    ...(message.steps ?? []).map(text => ({ kind: 'stage', text } as const)),
+    ...(message.receipts ?? []).map((receipt, receiptIndex) => ({ kind: 'tool', name: receipt.operation, receiptIndex } as const)),
+  ]
+}
+
+async function loadToolAudit(message: api.ChatMessage, event: Event) {
+  if (!(event.currentTarget instanceof HTMLDetailsElement) || !event.currentTarget.open
+    || !message.runId || !message.outcome || toolAudit.value[message.runId] || fetchingAudit.has(message.runId)) return
+  const id = message.runId
+  fetchingAudit.add(id)
+  try {
+    const run = await api.getAgentRun(id)
+    if (run) toolAudit.value[id] = run.events.filter(entry => entry.kind === '工具')
+  } catch {
+    // The full run page can retry when the backend is reachable again.
+  } finally {
+    fetchingAudit.delete(id)
+  }
+}
+
+function toolAuditEvent(message: api.ChatMessage, name: string) {
+  const matches = toolAudit.value[message.runId || '']?.filter(event => event.name === name)
+  const calls = message.executionTimeline?.filter(entry => entry.kind === 'tool' && !entry.call && entry.name === name)
+  return matches?.length === 1 && calls?.length === 1 ? matches[0] : undefined
 }
 
 const visibleSessions = computed(() => sessions.sessions.filter(item => Boolean(item.knowledgeOnly) === Boolean(props.knowledgeOnly)))
@@ -71,20 +125,22 @@ const sessionGroups = computed(() => {
   const groups = new Map<string, { path: string; label: string; sessions: api.Session[] }>()
   for (const session of visibleSessions.value) {
     const path = session.workspacePath || ''
-    const key = normalizePath(path)
+    const key = props.knowledgeOnly ? session.spaceId : normalizePath(path)
     let group = groups.get(key)
     if (!group) {
-      group = { path, label: path ? directoryName(path) : props.knowledgeOnly ? '知识库对话' : '普通对话', sessions: [] }
+      const label = props.knowledgeOnly
+        ? spaces.value.find(space => space.id === session.spaceId)?.name || '知识库对话'
+        : path ? directoryName(path) : '普通对话'
+      group = { path, label, sessions: [] }
       groups.set(key, group)
     }
     group.sessions.push(session)
   }
   return [...groups.entries()]
 })
-const workspaceActionsDisabled = computed(() => creatingWorkspaceChat.value || location.value.pending === 'choose' || !sessions.canSave())
 const currentSession = computed(() => visibleSessions.value.find(item => item.id === chatId.value))
 const messages = computed(() => currentSession.value ? sessions.messages(chatId.value) : [])
-const conversationTab = ref<'chat' | 'runs'>('chat')
+const conversationTab = ref<'chat' | 'runs' | 'wiki'>('chat')
 const selectedLog = ref('')
 const sessionLogs = computed(() => messages.value.flatMap((message, index, thread) => {
   if (message.role !== 'assistant' || !(message.runId || message.taskId || message.steps?.length || message.receipts?.length)) return []
@@ -101,17 +157,29 @@ function showChat() {
   conversationTab.value = 'chat'
   void nextTick(() => {
     resizeComposer()
-    if (messageList.value) messageList.value.scrollTop = messageList.value.scrollHeight
+    if (followingLatest.value) jumpToLatest()
   })
 }
 watch(chatId, () => {
+  followingLatest.value = true
+  permissionMode.value = 'workspaceWrite'
   conversationTab.value = 'chat'
   selectedLog.value = ''
 })
 const selectedSpace = computed(() => spaces.value.find(item => item.id === spaceId.value))
+function chooseKnowledge(event: Event) {
+  const value = (event.target as HTMLSelectElement).value
+  if (value === spaceId.value) return
+  spaceId.value = value
+  newChat()
+  void router.replace({ query: { spaceId: value } })
+}
+
 const scopeName = computed(() => selectedSpace.value?.name || '已选知识库')
 const location = computed(() => workspace.at(chatId.value))
 const workspaceLabel = computed(() => currentSession.value?.workspacePath || location.value.path)
+const canChooseFolder = computed(() => !props.knowledgeOnly && !workspaceLabel.value && !location.value.sandbox
+  && !currentSession.value?.sharedChatId && !messages.value.length)
 const workspaceName = computed(() => directoryName(workspaceLabel.value))
 const otherWorkspaces = computed(() => {
   const dirs = new Map<string, { id: string; label: string; path: string }>()
@@ -127,8 +195,22 @@ const promptTerm = computed(() => draft.value.match(/(?:^|\s)\/([^\s/]*)$/u)?.[1
 const matchingPrompts = computed(() => promptClosed.value || promptTerm.value === undefined
   ? [] : prompts.value.filter(item => item.name.toLowerCase().includes(promptTerm.value ?? '')))
 
-watch([chatId, () => messages.value.length, () => messages.value.at(-1)?.content, phase], () => {
-  if (messageList.value) messageList.value.scrollTop = messageList.value.scrollHeight
+function trackScroll() {
+  const viewport = messageList.value
+  if (viewport && conversationTab.value === 'chat') {
+    followingLatest.value = viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop <= 64
+  }
+}
+
+function jumpToLatest() {
+  const viewport = messageList.value
+  if (!viewport) return
+  followingLatest.value = true
+  viewport.scrollTop = viewport.scrollHeight
+}
+
+watch([messageList, chatId, () => messages.value.length, () => messages.value.at(-1)?.content, phase], () => {
+  if (conversationTab.value === 'chat' && followingLatest.value) jumpToLatest()
 }, { flush: 'post' })
 
 function resizeComposer() {
@@ -197,7 +279,7 @@ function confirmTarget() {
   const target = targetDialog.value
   if (!target) return
   targetDialog.value = null
-  void send({ workspaceId: target.workspaceId || undefined, access: { write: target.write, commands: target.commands } })
+  void send({ workspaceId: target.workspaceId || undefined, access: { write: target.write && allowsWrite.value, commands: target.commands && allowsCommands.value } })
 }
 
 function select(session: api.Session) {
@@ -219,69 +301,28 @@ function newChat() {
   notice.value = ''
   nextTick(() => composer.value?.focus())
 }
-async function chooseWorkspace() {
-  if (workspaceLabel.value || !sessions.canSave()) return
-  const id = chatId.value
-  const session = await bindChatWorkspace(id, spaceId.value)
-  if (session && session.id !== id && chatId.value === id) {
-    collapsedGroups.value.delete(normalizePath(session.workspacePath || ''))
-    select(session)
-  }
-}
-
 function toggleGroup(key: string) {
   if (collapsedGroups.value.has(key)) collapsedGroups.value.delete(key)
   else collapsedGroups.value.add(key)
 }
 
-function emptyWorkspaceSession(path: string): api.Session | undefined {
-  const empty = (session: api.Session) => samePath(session.workspacePath || '', path)
-    && !session.sharedChatId && !sessions.runs.has(session.id) && !sessions.opening.has(session.id)
-    && !workspace.at(session.id).pending && sessions.messages(session.id).length === 0
-  return visibleSessions.value.find(session => session.id === chatId.value && empty(session))
-    || visibleSessions.value.find(empty)
-}
-
-async function createWorkspaceChat(source?: api.Session) {
-  if (workspaceActionsDisabled.value) return
-  const reusable = source?.workspacePath ? emptyWorkspaceSession(source.workspacePath) : undefined
-  if (reusable) {
-    collapsedGroups.value.delete(normalizePath(reusable.workspacePath || ''))
-    select(reusable)
-    nextTick(() => composer.value?.focus())
-    return
-  }
-  const previous = chatId.value
-  const id = api.newId()
-  creatingWorkspaceChat.value = true
+async function chooseFolder() {
+  if (!canChooseFolder.value || location.value.pending || !sessions.canSave()) return
+  const id = chatId.value
+  const folder = location.value
   notice.value = ''
-  try {
-    const session = await bindChatWorkspace(id, '', source?.id)
-    if (session?.workspacePath) collapsedGroups.value.delete(normalizePath(session.workspacePath))
-    if (chatId.value !== previous) return
-    if (session) {
-      select(session)
-      nextTick(() => composer.value?.focus())
-    } else notice.value = workspace.at(id).error
-  } finally {
-    creatingWorkspaceChat.value = false
-  }
-}
+  await workspace.choose(id)
+  if (!folder.path) return
 
-async function bindChatWorkspace(id: string, knowledgeId: string, fromWorkspaceId?: string) {
-  await workspace.choose(id, fromWorkspaceId)
-  const selected = workspace.at(id).path
-  if (selected) {
-    const reusable = emptyWorkspaceSession(selected)
-    if (reusable && reusable.id !== id) {
-      await workspace.release(id)
-      return reusable
-    }
-    const session = sessions.ensure({ id, title: '新会话', spaceId: knowledgeId })
-    session.workspacePath = selected
-    await sessions.save(id).catch(() => {})
-    return session
+  const session = sessions.ensure({ id, title: '新会话', spaceId: spaceId.value })
+  session.workspacePath = folder.path
+  collapsedGroups.value.delete(normalizePath(folder.path))
+  try {
+    await sessions.save(id)
+  } catch (error) {
+    if (chatId.value === id) notice.value = errorText(error)
   }
+  if (chatId.value === id) void nextTick(() => composer.value?.focus())
 }
 async function removeSession() {
   const session = currentSession.value
@@ -300,11 +341,26 @@ function insertPrompt(prompt: AgentPreset) {
   nextTick(() => composer.value?.focus())
 }
 
+function updateModelChoices(settings: ModelSettings) {
+  const choices = settings.providers.filter(row => row.enabled && row.hasApiKey && row.protocol !== 'OPENAI_EMBEDDING')
+    .sort((left, right) => left.priority - right.priority).map(row => ({ id: row.id, label: row.model }))
+  if (settings.openCodeFree?.hasApiKey) {
+    choices.push(...settings.openCodeFree.models.map(model => ({ id: 'opencode-free:' + model, label: model })))
+  }
+  models.value = choices
+  if (!choices.some(model => model.id === modelId.value)) modelId.value = ''
+}
+
+watch(savedModelSettings, settings => {
+  if (settings) updateModelChoices(settings)
+}, { flush: 'sync' })
+
 async function refreshJava() {
   if (loadingJava.value) return
   loadingJava.value = true
   javaNotice.value = ''
   try {
+    const lastSaved = savedModelSettings.value
     const knowledgeRequest = api.getKnowledgeSpaces()
     void knowledgeRequest.then(
       items => sessions.refreshShared(['', ...items.filter(item => !item.deleting).map(item => item.id)]),
@@ -319,12 +375,8 @@ async function refreshJava() {
       spaces.value = knowledge.value.filter(space => !space.deleting)
       if (!currentSession.value && !selectedSpace.value) spaceId.value = ''
     }
-    if (modelSettings.status === 'fulfilled') {
-      const settings = modelSettings.value
-      models.value = settings.providers.filter(row => row.enabled && row.hasApiKey && row.protocol !== 'OPENAI_EMBEDDING')
-        .sort((left, right) => left.priority - right.priority).map(row => ({ id: row.id, label: row.model }))
-      if (settings.openCodeFree?.hasApiKey) models.value.push(...settings.openCodeFree.models.map(model => ({ id: 'opencode-free:' + model, label: model })))
-      if (!models.value.some(model => model.id === modelId.value)) modelId.value = ''
+    if (modelSettings.status === 'fulfilled' && lastSaved === savedModelSettings.value) {
+      updateModelChoices(modelSettings.value)
     }
     if (skillList.status === 'fulfilled') {
       skills.value = skillList.value.filter(item => item.enabled)
@@ -344,6 +396,19 @@ function outcomeLabel(message: api.ChatMessage): string {
     case 'incomplete': return '结果未确认'
     default: return ''
   }
+}
+
+function elapsedLabel(milliseconds?: number): string {
+  if (milliseconds == null || !Number.isFinite(milliseconds)) return ''
+  const seconds = Math.floor(milliseconds / 1000)
+  if (!seconds) return '用时不到 1 秒'
+  const hours = Math.floor(seconds / 3600)
+  const minutes = Math.floor(seconds / 60) % 60
+  return '用时 ' + (hours ? hours + ' 小时 ' : '') + (minutes ? minutes + ' 分 ' : '') + seconds % 60 + ' 秒'
+}
+
+function hasExecutionDetails(item: api.ChatMessage): boolean {
+  return Boolean(item.executionTimeline?.length || item.steps?.length || item.receipts?.length || item.outputDirectory || item.targetWorkspace)
 }
 
 function confirmedResult(receipts: api.WorkspaceReceipt[]): string {
@@ -410,6 +475,7 @@ async function send(target?: api.WorkspaceTargetRequest) {
   const provider = modelId.value || undefined
   session.modelProviderId = provider
   const chosenSkills = [...skillIds.value]
+  const mode = props.knowledgeOnly ? undefined : permissionMode.value
   const recentRequests = canRouteWorkspace ? thread.filter(item => item.role === 'user').slice(-3).map(item => item.content.slice(0, 700)) : undefined
   const recentMessages = canRouteWorkspace ? conversationContext(thread) : undefined
   if (!thread.length) {
@@ -420,8 +486,10 @@ async function send(target?: api.WorkspaceTargetRequest) {
   notice.value = ''
   draft.value = ''
   const localOnly = local || !!target
+  const started = performance.now()
+  followingLatest.value = true
   thread.push({ id: api.newId(), role: 'user', content: message, localOnly },
-    { id: api.newId(), role: 'assistant', content: '', steps: [], localOnly })
+    { id: api.newId(), role: 'assistant', content: '', steps: [], executionTimeline: [], localOnly })
   const input = thread[thread.length - 2]
   const output = thread[thread.length - 1]
   sessions.runs.set(session.id, {
@@ -437,7 +505,7 @@ async function send(target?: api.WorkspaceTargetRequest) {
     await api.streamAgentDispatch({
       requestId: request.id, message, chatId: session.id, sharedChatId: session.sharedChatId || undefined, spaceId: session.spaceId || undefined,
       modelProviderId: provider, skillIds: chosenSkills, knowledgeOnly: props.knowledgeOnly, recentRequests, recentMessages,
-      targetWorkspace: target,
+      permissionMode: mode, targetWorkspace: target,
     }, ({ event, data }) => {
       sessions.schedule(session.id)
       switch (event) {
@@ -454,10 +522,15 @@ async function send(target?: api.WorkspaceTargetRequest) {
           output.changes = data
           input.localOnly = output.localOnly = true
           break
+        case 'workspace_tool':
+          output.executionTimeline?.push({ kind: 'tool', name: data.operation, call: data })
+          break
         case 'workspace_receipt': {
-          output.workspace = true
           const receipts = output.receipts ??= []
-          receipts.push(data)
+          const receiptIndex = receipts.push(data) - 1
+          const entry = data.requestId ? output.executionTimeline?.find(item => item.kind === 'tool' && item.call?.requestId === data.requestId) : undefined
+          if (entry?.kind === 'tool') entry.receiptIndex = receiptIndex
+          else output.executionTimeline?.push({ kind: 'tool', name: data.operation, receiptIndex })
           break
         }
         case 'route':
@@ -468,13 +541,14 @@ async function send(target?: api.WorkspaceTargetRequest) {
           break
         case 'thinking':
           request.phase = data.name?.trim() || (data.step ? '执行第 ' + data.step + ' 步' : '准备任务')
-          output.steps?.push(request.phase)
+          appendStage(output, request.phase)
           break
         case 'tools': {
-          const names = data.names.filter(name => name.trim()).map(name => workspaceToolLabels[name] || name).join('、')
-          if (!names) break
-          const step = output.workspace ? names : '工具：' + names
-          if (step && output.steps?.at(-1) !== step) output.steps?.push(step)
+          // Desktop brokers publish the actual invocation with a request ID.
+          for (const name of data.names) {
+            if (!name.trim() || (output.workspace && mirroredWorkspaceTools.has(name))) continue
+            output.executionTimeline?.push({ kind: 'tool', name })
+          }
           break
         }
         case 'delta': output.content += data.text; break
@@ -493,6 +567,7 @@ async function send(target?: api.WorkspaceTargetRequest) {
     if (task) {
       const result = await api.waitForTask(task, request.polling.signal, status => {
         request.phase = status.stage || '工作流进度 ' + (status.progress ?? 0) + '%'
+        appendStage(output, request.phase)
       })
       if (result.status === 'COMPLETED' && result.result && typeof result.result === 'object' && Array.isArray(result.result.sources)) {
         output.sources = result.result.sources as api.KnowledgeSource[]
@@ -517,6 +592,7 @@ async function send(target?: api.WorkspaceTargetRequest) {
       : errorText(error)
     if (!cancelled && !local && (interrupted || code === 'java_unauthorized')) javaNotice.value = output.outcomeDetail
   } finally {
+    output.elapsedMs = Math.round(performance.now() - started)
     if (!target && (local || output.workspace)) {
       workspaceState.revision++
       if (!local && !workspaceState.sandbox) void workspace.refreshSandbox(session.id).catch(() => {})
@@ -537,35 +613,43 @@ onMounted(() => {
   })
   if (composer.value) composerObserver.observe(composer.value)
   const requested = route.query.spaceId
+  if (props.knowledgeOnly && typeof route.query.question === 'string') draft.value = route.query.question.slice(0, 1000)
   if (typeof requested === 'string') spaceId.value = requested
-  else if (visibleSessions.value[0]) select(visibleSessions.value[0])
+  else if (!props.knowledgeOnly && autoSelectHistory && !route.query.sessionId && visibleSessions.value[0]) select(visibleSessions.value[0])
+  if (props.knowledgeOnly && route.query.view === 'wiki') conversationTab.value = 'wiki'
   void refreshJava()
 })
+watch(() => route.query.new, requested => {
+  if (props.knowledgeOnly || requested !== '1') return
+  newChat()
+  const query = { ...route.query }
+  delete query.new
+  delete query.sessionId
+  void router.replace({ query })
+}, { immediate: true })
+watch(() => route.query.sessionId, requested => {
+  if (typeof requested !== 'string') return
+  const session = visibleSessions.value.find(item => item.id === requested)
+  if (session) select(session)
+}, { immediate: true })
 onBeforeUnmount(() => composerObserver?.disconnect())
 watch(visibleSessions, items => {
-  if (autoSelectHistory && !currentSession.value && !draft.value && items.length && !route.query.spaceId && !workspace.at(chatId.value).path) select(items[0])
+  if (!props.knowledgeOnly && autoSelectHistory && !currentSession.value && !draft.value && items.length && !route.query.spaceId && !workspace.at(chatId.value).path) select(items[0])
 }, { flush: 'post' })
 </script>
 
 <template>
   <main class="agent-page">
-    <Teleport to="#desktop-session-actions">
-      <div class="session-actions">
-        <button class="session-action" type="button" :disabled="location.pending === 'choose'" @click="newChat">
-          <span aria-hidden="true">＋</span> 新建对话
-        </button>
-        <button v-if="!knowledgeOnly" class="session-action" type="button" :disabled="workspaceActionsDisabled" @click="createWorkspaceChat()">
-          <span class="folder-icon" aria-hidden="true"></span> 添加工作区
-        </button>
-      </div>
-    </Teleport>
     <Teleport to="#desktop-session-list">
       <section class="session-rail" aria-label="会话列表">
         <div class="row spread session-heading">
-          <h2>会话</h2>
+          <h2>{{ knowledgeOnly ? '知识库会话' : '会话' }}</h2>
           <button class="session-refresh" type="button" :disabled="loadingJava || sessions.syncing" @click="refreshJava">
             {{ sessions.syncing ? '同步中…' : '同步历史' }}
           </button>
+        </div>
+        <div v-if="knowledgeOnly" class="row session-heading">
+          <button type="button" class="session-refresh" :disabled="!selectedSpace" @click="newChat">新建问答</button>
         </div>
         <p v-if="!visibleSessions.length" class="muted">暂无会话</p>
         <div v-else class="session-list">
@@ -577,8 +661,6 @@ watch(visibleSessions, items => {
                 <span v-if="group.path" class="folder-icon" aria-hidden="true"></span>
                 <span class="truncate">{{ group.label }}</span>
               </button>
-              <button v-if="group.path" type="button" class="group-add" :disabled="workspaceActionsDisabled"
-                :aria-label="'在 ' + group.label + ' 新建对话'" title="在此工作区新建对话" @click="createWorkspaceChat(group.sessions[0])">＋</button>
             </div>
             <div v-if="!collapsedGroups.has(key)" class="session-group-items">
               <button v-for="session in group.sessions" :key="session.id" type="button" class="item-button session-item"
@@ -593,15 +675,33 @@ watch(visibleSessions, items => {
         <button v-if="currentSession" type="button" class="danger session-delete" :disabled="busy || loadingHistory || !!location.pending" @click="removeSession">删除当前会话</button>
       </section>
     </Teleport>
-    <header v-if="currentSession || messages.length" class="conversation-heading">
-      <h1 class="truncate" :title="currentSession?.title">{{ currentSession?.title || '当前对话' }}</h1>
+    <header v-if="knowledgeOnly || currentSession || messages.length" class="conversation-heading">
+      <div v-if="knowledgeOnly" class="row spread knowledge-toolbar">
+        <select :value="spaceId" aria-label="选择知识库" :disabled="loadingJava || !spaces.length" @change="chooseKnowledge">
+          <option value="" disabled>选择知识库</option>
+          <option v-if="spaceId && !selectedSpace" :value="spaceId" disabled>当前知识库不可用</option>
+          <option v-for="space in spaces" :key="space.id" :value="space.id">{{ space.name }}</option>
+        </select>
+        <div class="row knowledge-tools">
+          <RouterLink class="button" :to="{ path: '/knowledge-base', query: selectedSpace ? { spaceId } : {} }">{{ selectedSpace ? '管理文档' : '管理知识库' }}</RouterLink>
+          <KnowledgeImport v-if="selectedSpace" :space="selectedSpace" />
+        </div>
+      </div>
+      <h1 v-else class="truncate" :title="currentSession?.title">{{ currentSession?.title || '当前对话' }}</h1>
       <nav class="conversation-tabs" aria-label="当前会话视图">
         <button type="button" :aria-pressed="conversationTab === 'chat'" @click="showChat">对话</button>
-        <button type="button" :aria-pressed="conversationTab === 'runs'" @click="showLogs()">运行日志</button>
+        <button v-if="knowledgeOnly" type="button" :aria-pressed="conversationTab === 'wiki'" :disabled="!selectedSpace"
+          @click="conversationTab = 'wiki'">Wiki</button>
+        <button v-if="!knowledgeOnly || currentSession" type="button" :aria-pressed="conversationTab === 'runs'" @click="showLogs()">运行日志</button>
+        <span v-if="workspaceLabel" class="conversation-folder truncate" :title="workspaceLabel">{{ workspaceName }}</span>
       </nav>
     </header>
     <RunsView v-if="conversationTab === 'runs'" :key="chatId"
       :session-logs="sessionLogs" :selected-log="selectedLog" :busy="busy" />
+    <section v-if="knowledgeOnly && conversationTab === 'wiki'" class="knowledge-wiki" aria-label="知识库 Wiki">
+      <WikiView v-if="selectedSpace" :key="spaceId" :embedded-space-id="spaceId" />
+      <p v-else class="empty">选择可用的知识库后查看 Wiki。</p>
+    </section>
     <section v-show="conversationTab === 'chat'" class="conversation" :class="{ 'is-start': !messages.length }" aria-label="当前会话">
       <div v-if="javaNotice" class="java-notice row spread" role="status">
         <span>{{ javaNotice }}</span>
@@ -610,95 +710,120 @@ watch(visibleSessions, items => {
       <p v-if="sessions.historyError" class="muted" role="status">共享历史暂不可用，已保存的对话仍可查看。{{ sessions.historyError }}</p>
       <p v-if="loadingHistory" class="muted" role="status">正在同步会话历史…</p>
       <header v-if="!messages.length" class="agent-welcome">
-        <h1>{{ knowledgeOnly ? '向知识库提问' : '今天想完成什么？' }}</h1>
+        <h1>{{ knowledgeOnly ? (selectedSpace ? '向「' + scopeName + '」提问' : '向知识库提问') : '今天想完成什么？' }}</h1>
       </header>
-      <div v-if="messages.length" ref="messageList" class="messages" aria-label="对话消息">
-        <article v-for="item in messages" :key="item.id" class="bubble stack" :data-role="item.role">
-          <div class="row"><strong>{{ item.role === 'user' ? '你' : 'Agent' }}</strong><span v-if="item.route" class="badge">{{ item.route }}</span>
-            <span v-if="item.outcome" class="badge outcome-badge" :data-outcome="item.outcome">{{ outcomeLabel(item) }}</span>
-          </div>
-          <p v-if="item.outputDirectory" class="muted target-path">
-            默认文件目录 <code>{{ item.outputDirectory }}</code>
-          </p>
-          <p v-if="item.targetWorkspace" class="muted target-path">
-            本轮工作区 <code>{{ item.targetWorkspace.path }}</code> · {{ item.targetWorkspace.write ? '读写' : '只读' }}
-            · {{ item.targetWorkspace.commands ? '允许命令' : '禁止命令' }}
-          </p>
-          <p v-if="item.cleanupWarning" class="error" role="alert">{{ item.cleanupWarning }}</p>
-          <button v-if="item.taskId || item.runId" type="button" class="message-run-link" @click="showLogs(item.id)">查看本次运行</button>
-          <p v-if="busy && item === messages.at(-1)" class="row muted" role="status"><span class="spinner" aria-hidden="true"></span>{{ phase }}</p>
-          <details v-if="item.steps?.length" :open="busy && item === messages.at(-1) && !item.workspace">
-            <summary>执行路径</summary>
-            <ol><li v-for="(step, index) in item.steps" :key="index">{{ step }}</li></ol>
-          </details>
-          <section v-if="item.changes?.files.length" class="task-changes">
-            <div class="row">
-              <strong>本次文件改动（{{ item.changes.files.length }}）</strong>
-              <span v-if="item.changes.undone" role="status">已撤销</span>
-              <button v-else type="button" :disabled="busy || !!undoing" @click="undoChanges(item)">撤销本次改动</button>
-            </div>
-            <details v-for="file in item.changes.files" :key="file.path">
-              <summary>{{ file.kind === 'added' ? '新增' : file.kind === 'deleted' ? '删除' : '修改' }} <code>{{ file.path }}</code></summary>
-              <pre class="task-diff">{{ file.diff }}</pre>
-            </details>
-          </section>
-          <details v-if="item.receipts?.length" :open="item.receipts.some(receipt => !!receipt.command)">
-            <summary>{{ item.receipts.some(receipt => !!receipt.command) ? "测试结果与执行详情" : "查看执行详情" }}（{{ item.receipts.length }}）</summary>
-            <ul class="receipt-list">
-              <li v-for="(receipt, index) in item.receipts" :key="index">
-                <span>{{ workspaceToolLabels[receipt.operation] || receipt.operation }}</span>
-                <code v-if="receipt.path">{{ receipt.path }}</code>
-                <small>{{ receipt.ok ? '成功' : '失败' }}<template v-if="receipt.exitCode !== null"> · 退出码 {{ receipt.exitCode }}</template></small>
-                <code v-if="receipt.command">{{ receipt.command }}</code>
-                <small v-if="receipt.truncated">输出已截断</small>
-                <pre v-if="receipt.stdout || receipt.stderr || receipt.error">{{ [receipt.stdout, receipt.stderr, receipt.error].filter(Boolean).join('\n') }}</pre>
-              </li>
-            </ul>
-          </details>
-          <MarkdownMessage v-if="item.role === 'assistant' && item.content.trim()" :content="item.content" />
-          <p v-else-if="item.content.trim()" class="message-text">{{ item.content.trimEnd() }}</p>
-          <p v-if="item.outcomeDetail" class="muted">{{ item.outcomeDetail }}</p>
-          <p v-if="item.receipts?.length && (!item.content.trim() || item.outcome !== 'completed')" class="message-text">
-            {{ confirmedResult(item.receipts) }}
-          </p>
-          <details v-if="item.sources?.length" class="message-sources">
-            <summary>知识库来源（{{ item.sources.length }}）</summary>
-            <div class="stack">
-              <blockquote v-for="source in item.sources" :key="source.reference">
-                <strong>{{ source.reference }} {{ source.source }}</strong>
-                <p>{{ source.excerpt }}</p>
-              </blockquote>
-            </div>
-          </details>
-        </article>
+      <div v-if="messages.length" ref="messageList" class="message-scroll" aria-label="对话消息" tabindex="0" @scroll.passive="trackScroll">
+        <div class="messages chat-width">
+          <article v-for="item in messages" :key="item.id" class="chat-message" :data-role="item.role"
+            :aria-label="item.role === 'user' ? '你' : '助手'">
+            <p v-if="item.role === 'user'" class="message-text user-bubble">{{ item.content.trimEnd() }}</p>
+            <template v-else>
+              <p v-if="busy && item === messages.at(-1) && !item.outcome" class="row turn-progress" role="status">
+                <span class="spinner" aria-hidden="true"></span>{{ phase }}
+              </p>
+              <details v-if="hasExecutionDetails(item)" class="execution-fold">
+                <summary>
+                  <span v-if="item.outcome" :data-outcome="item.outcome">{{ outcomeLabel(item) }}</span>
+                  <span v-else>执行详情</span>
+                  <span v-if="item.elapsedMs != null">{{ elapsedLabel(item.elapsedMs) }}</span>
+                  <span v-if="item.steps?.length">{{ item.steps.length }} 个步骤</span>
+                  <span v-if="item.receipts?.length">{{ item.receipts.length }} 条工具回执</span>
+                </summary>
+                <div class="execution-body">
+                  <p v-if="item.route" class="muted">{{ item.route }}</p>
+                  <p v-if="item.outputDirectory" class="target-path">
+                    默认文件目录 <code>{{ item.outputDirectory }}</code>
+                  </p>
+                  <p v-if="item.targetWorkspace" class="target-path">
+                    本轮工作区 <code>{{ item.targetWorkspace.path }}</code> · {{ item.targetWorkspace.write ? '读写' : '只读' }}
+                    · {{ item.targetWorkspace.commands ? '允许命令' : '禁止命令' }}
+                  </p>
+                  <p v-if="!item.executionTimeline && item.steps?.length && item.receipts?.length" class="muted">
+                    这条历史回复的阶段和回执分别保存。
+                  </p>
+                  <ol class="execution-timeline" aria-label="执行时间线">
+                    <li v-for="(entry, index) in executionEntries(item)" :key="index" :data-kind="entry.kind">
+                      <span v-if="entry.kind === 'stage'" class="execution-stage">{{ entry.text }}</span>
+                      <details v-else class="execution-tool" @toggle="entry.receiptIndex == null && loadToolAudit(item, $event)">
+                        <summary>
+                          <span>{{ workspaceToolLabels[entry.name] || entry.name }}</span>
+                          <small v-if="entry.receiptIndex != null">
+                            {{ item.receipts?.[entry.receiptIndex]?.ok ? '成功' : '失败' }}
+                          </small>
+                        </summary>
+                        <template v-if="entry.receiptIndex != null && item.receipts?.[entry.receiptIndex]">
+                          <template v-for="receipt in [item.receipts[entry.receiptIndex]]" :key="entry.receiptIndex">
+                            <p v-if="receipt.path"><code>{{ receipt.path }}</code></p>
+                            <p v-if="receipt.command"><code>{{ receipt.command }}</code></p>
+                            <p v-if="receipt.exitCode != null">退出码 {{ receipt.exitCode }}</p>
+                            <small v-if="receipt.truncated" class="muted">输出已截断</small>
+                            <pre v-if="receipt.stdout || receipt.stderr || receipt.error">{{ [receipt.stdout, receipt.stderr, receipt.error].filter(Boolean).join('\n') }}</pre>
+                            <p v-if="receipt.command && receipt.exitCode == null && !receipt.error" class="muted">命令输出见下方回复。</p>
+                          </template>
+                        </template>
+                        <template v-else-if="entry.call">
+                          <p v-if="entry.call.path"><code>{{ entry.call.path }}</code></p>
+                          <p v-if="entry.call.command"><code>{{ entry.call.command }}</code></p>
+                          <p class="muted">{{ item.outcome ? '未收到本次工具回执。' : '等待工具回执…' }}</p>
+                        </template>
+                        <template v-else>
+                          <p v-for="audit in [toolAuditEvent(item, entry.name)]" :key="entry.name" class="muted">
+                            <template v-if="audit">{{ audit.status }} · {{ audit.elapsedMs }} 毫秒<span v-if="audit.reason"> · {{ audit.reason }}</span></template>
+                            <template v-else>{{ item.outcome ? '暂无可对应的详细回执，可查看本次运行日志。' : '工具调用已报告。' }}</template>
+                          </p>
+                        </template>
+                      </details>
+                    </li>
+                  </ol>
+                </div>
+              </details>
+              <p v-else-if="item.outcome" class="turn-meta">
+                <span :data-outcome="item.outcome">{{ outcomeLabel(item) }}</span>
+                <span v-if="item.elapsedMs != null">{{ elapsedLabel(item.elapsedMs) }}</span>
+              </p>
+              <p v-if="item.cleanupWarning" class="error" role="alert">{{ item.cleanupWarning }}</p>
+              <MarkdownMessage v-if="item.content.trim()" :content="item.content" />
+              <p v-if="item.outcomeDetail" class="muted">{{ item.outcomeDetail }}</p>
+              <p v-if="item.receipts?.length && (!item.content.trim() || item.outcome !== 'completed')" class="message-text">
+                {{ confirmedResult(item.receipts) }}
+              </p>
+              <WorkspaceChangesCard v-if="item.changes?.files.length" :changes="item.changes"
+                :undo-disabled="busy || !!undoing" @undo="undoChanges(item)" />
+              <section v-if="item.sources?.length" class="message-sources stack" aria-label="回答引用">
+                <h3>引用来源 <span class="badge">{{ item.sources.length }}</span></h3>
+                <details v-for="(source, index) in item.sources" :key="index" class="source-entry">
+                  <summary><span class="badge">{{ String(source.reference || index + 1).replace(/^\[|\]$/g, '') }}</span> {{ source.source }}</summary>
+                  <blockquote v-if="source.excerpt">{{ source.excerpt }}</blockquote>
+                  <RouterLink v-if="currentSession?.spaceId && source.source"
+                    :to="{ path: '/knowledge-base', query: { spaceId: currentSession.spaceId, q: source.source } }">在文档中按来源名查找</RouterLink>
+                </details>
+              </section>
+              <footer v-if="item.taskId || item.runId" class="message-actions">
+                <button type="button" class="message-run-link" @click="showLogs(item.id)">查看本次运行</button>
+              </footer>
+            </template>
+          </article>
+        </div>
       </div>
-      <div class="composer-area">
-        <div v-if="!knowledgeOnly || currentSession?.spaceId || (!messages.length && spaces.length)"
+      <div class="composer-area chat-width">
+        <button v-if="messages.length && !followingLatest" type="button" class="jump-to-latest"
+          aria-label="回到最新消息" title="回到最新消息" @click="jumpToLatest">↓</button>
+        <div v-if="canChooseFolder || (!knowledgeOnly && currentSession?.spaceId)"
           class="composer-context" aria-label="会话范围">
-          <template v-if="!knowledgeOnly">
-            <span v-if="workspaceLabel" class="composer-chip" :title="workspaceLabel">
-              <span class="folder-icon" aria-hidden="true"></span><span class="truncate">{{ workspaceName }}</span>
-            </span>
-            <button v-if="!workspaceLabel && !location.sandbox" type="button" class="composer-chip"
-              :disabled="busy || !!location.pending || !sessions.canSave()" @click="chooseWorkspace">
-              {{ location.pending === 'choose' ? '选择中…' : '选择工作区' }}
-            </button>
-            <button v-if="workspaceLabel" type="button" class="composer-chip" :disabled="busy || !!location.pending"
-              @click="requestTarget">本轮授权其他目录</button>
-          </template>
-          <select v-if="!messages.length && (knowledgeOnly || spaces.length)" v-model="spaceId" class="composer-chip"
-            aria-label="选择知识库" :disabled="busy || !spaces.length">
-            <option value="" :disabled="knowledgeOnly">{{ knowledgeOnly ? '选择知识库' : '不使用知识库' }}</option>
-            <option v-for="space in spaces" :key="space.id" :value="space.id">{{ space.name }}</option>
-          </select>
-          <span v-else-if="currentSession?.spaceId" class="composer-chip truncate" :title="scopeName">{{ scopeName }}</span>
+          <button v-if="canChooseFolder" type="button" class="composer-chip directory-picker"
+            :disabled="!!location.pending || !sessions.canSave()" @click="chooseFolder">
+            <span class="folder-icon" aria-hidden="true"></span>
+            {{ location.pending === 'choose' ? '正在选择…' : '选择工作目录' }}
+          </button>
+          <span v-if="canChooseFolder" class="muted default-directory-note">默认保存到 runtime</span>
+          <span v-if="currentSession?.spaceId" class="composer-chip truncate" :title="scopeName">{{ scopeName }}</span>
         </div>
         <form class="agent-composer" @submit.prevent="targetDialog ? undefined : send()">
           <div v-if="matchingPrompts.length" class="prompt-picker row" aria-label="可插入的 Prompt">
             <button v-for="prompt in matchingPrompts" :key="prompt.id" type="button" @click="insertPrompt(prompt)">{{ prompt.name }}</button>
           </div>
           <textarea ref="composer" v-model="draft" rows="2" aria-label="输入消息" title="Enter 发送，Shift + Enter 换行"
-            :placeholder="knowledgeOnly ? '就知识库中的资料提问，输入 / 插入 Prompt' : '描述你想完成的任务，输入 / 插入 Prompt'"
+            :placeholder="knowledgeOnly ? (selectedSpace ? '就当前知识库提问' : '先选择一个知识库') : '描述你想完成的任务，输入 / 插入 Prompt'"
             @input="promptClosed = false; targetDialog = null" @keydown="composerKeydown"
             @compositionstart="composing = true" @compositionend="composing = false"
             @keydown.esc="promptClosed = true; targetDialog = null" />
@@ -712,19 +837,25 @@ watch(visibleSessions, items => {
               </select>
             </label>
             <div class="row">
-              <label><input v-model="targetDialog.write" type="checkbox" /> 允许修改文件</label>
-              <label><input v-model="targetDialog.commands" type="checkbox" /> 允许运行命令或测试</label>
+              <label><input :checked="targetDialog.write && allowsWrite" :disabled="!allowsWrite"
+                @change="targetDialog.write = ($event.target as HTMLInputElement).checked" type="checkbox" /> 允许修改文件</label>
+              <label><input :checked="targetDialog.commands && allowsCommands" :disabled="!allowsCommands"
+                @change="targetDialog.commands = ($event.target as HTMLInputElement).checked" type="checkbox" /> 允许运行命令或测试</label>
             </div>
             <div class="row">
               <button type="button" class="primary" :disabled="!draft.trim()" @click="confirmTarget">继续授权</button>
               <button type="button" @click="targetDialog = null">取消</button>
             </div>
           </section>
-          <ModelUsage v-if="busy || messages.at(-1)?.usage" :usage="messages.at(-1)?.usage" :busy="busy" />
           <div class="composer-bar">
             <div class="composer-options" aria-label="会话选项">
               <SessionAttachments ref="attachments" :chat-id="currentSession?.sharedChatId || chatId" :space-id="spaceId"
                 :ensure-chat-id="ensureAttachmentSession" :disabled="busy || loadingHistory || !sessions.canSave()" @uploaded="attachmentUploaded" />
+              <select v-if="!knowledgeOnly" v-model="permissionMode" class="composer-chip permission-select"
+                aria-label="工作区权限" :title="permissionModes.find(mode => mode.value === permissionMode)?.description"
+                :disabled="busy || !!targetDialog">
+                <option v-for="mode in permissionModes" :key="mode.value" :value="mode.value" :title="mode.description">{{ mode.label }}</option>
+              </select>
               <details v-if="skills.length" class="composer-skills">
                 <summary class="composer-chip">Skills{{ skillIds.length ? ' · ' + skillIds.length : '' }}</summary>
                 <div class="skills-panel stack">
@@ -746,14 +877,13 @@ watch(visibleSessions, items => {
                 aria-label="发送" title="发送（Enter），Shift + Enter 换行">↑</button>
             </div>
           </div>
-          <div v-if="!knowledgeOnly && (workspaceLabel || location.sandbox)" class="workspace-preview row">
-            <span class="truncate" :title="workspaceLabel || location.sandbox?.workspacePath">
-              {{ workspaceLabel || location.sandbox?.workspacePath }}
-            </span>
-            <span class="muted">命令按需隔离执行 · 文件持续共享</span>
-            <RouterLink v-if="!workspace.nativeSandbox?.available" to="/workspace">查看原生沙箱状态</RouterLink>
+          <div v-if="!knowledgeOnly && workspace.nativeSandbox && !workspace.nativeSandbox.available" class="workspace-preview">
+            <RouterLink to="/workspace">查看本地执行状态</RouterLink>
           </div>
         </form>
+        <div v-if="busy || messages.at(-1)?.usage" class="composer-metrics">
+          <ModelUsage :usage="messages.at(-1)?.usage" :busy="busy" />
+        </div>
         <p v-if="knowledgeOnly && !loadingJava && currentSession && !selectedSpace && !javaNotice" class="muted composer-note">
           此会话的知识库不可用，请新建会话后选择其他知识库。
         </p>
@@ -773,20 +903,25 @@ watch(visibleSessions, items => {
 .target-path { overflow-wrap: anywhere; }
 .agent-page { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 .session-rail { display: flex; flex: 1; flex-direction: column; gap: .45rem; min-width: 0; min-height: 0; padding-top: .45rem; }
-.session-actions { display: grid; gap: .2rem; }
-.session-action, .session-group-toggle, .session-refresh, .group-add {
+.session-group-toggle, .session-refresh {
   display: flex; align-items: center; gap: .45rem; min-width: 0; padding: .4rem .45rem;
   border: 1px solid transparent; background: transparent; text-align: left;
 }
-.session-action:hover, .session-group-toggle:hover, .session-refresh:hover, .group-add:hover { background: #e8efed; }
-.session-action { font-weight: 600; }
-.session-action:first-child { justify-content: center; padding: .6rem; border: 1px solid #d6dfdf; border-radius: .65rem; background: white; }
+.session-group-toggle:hover, .session-refresh:hover { background: #e8efed; }
 .conversation-heading { flex: none; min-width: 0; padding: .85rem clamp(.8rem, 3vw, 2rem) 0; border-bottom: 1px solid var(--line); }
+.knowledge-toolbar select { max-width: min(100%, 20rem); }
+.knowledge-tools { margin-left: auto; }
+.knowledge-wiki { min-height: 0; min-width: 0; flex: 1; overflow: auto; }
+.knowledge-wiki > .empty { padding: 1rem; }
 .conversation-heading h1 { font-size: 1.08rem; font-weight: 650; }
-.conversation-tabs { display: flex; gap: 1rem; padding-top: .35rem; }
+.conversation-tabs { display: flex; align-items: center; gap: 1rem; padding-top: .35rem; }
+.conversation-folder { margin-left: auto; color: var(--muted); font-size: .85rem; }
+.directory-picker { border-color: var(--line); }
+.default-directory-note { font-size: .8rem; }
 .conversation-tabs button { border: 0; border-radius: 0; border-bottom: 2px solid transparent; padding: .45rem .15rem; background: transparent; color: var(--muted); }
 .conversation-tabs button[aria-pressed="true"] { color: var(--brand); border-bottom-color: var(--brand); }
-.message-run-link { justify-self: start; color: var(--brand); }
+.message-run-link { border-color: transparent; background: transparent; color: var(--muted); padding: .25rem .45rem; font-size: .82rem; }
+.message-run-link:hover { color: var(--brand); }
 .agent-page > :deep(.session-runs) { flex: 1; min-height: 0; width: 100%; }
 .composer-context, .composer-submit { display: flex; align-items: center; flex-wrap: wrap; gap: .4rem; }
 .composer-context { padding: 0 .25rem .5rem; }
@@ -799,7 +934,6 @@ watch(visibleSessions, items => {
 .session-group { min-width: 0; }
 .session-group-header { display: flex; align-items: center; min-width: 0; }
 .session-group-toggle { flex: 1; color: var(--muted); font-size: .82rem; font-weight: 600; }
-.group-add { flex: none; color: var(--muted); }
 .group-chevron { width: .4rem; height: .4rem; flex: none; margin-inline: .12rem; border-right: 1px solid currentColor; border-bottom: 1px solid currentColor; transform: rotate(-45deg); }
 .session-group-toggle[aria-expanded='true'] .group-chevron { transform: rotate(45deg) translateY(-.08rem); }
 .folder-icon { position: relative; display: inline-block; flex: none; width: .95rem; height: .7rem; border: 1px solid currentColor; border-radius: .12rem; }
@@ -809,44 +943,68 @@ watch(visibleSessions, items => {
 .session-item .badge { flex: none; }
 .session-delete { margin-top: auto; }
 .conversation { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; padding: 0 clamp(.75rem, 3vw, 2rem); }
-.conversation.is-start { overflow: auto; }
+.conversation.is-start { overflow: auto; background: radial-gradient(ellipse at 50% 43%, #f1f8f6, transparent 62%); }
 .java-notice { align-self: center; width: min(100%, 1040px); padding: .45rem 0; color: var(--muted); font-size: .85rem; }
 .agent-welcome { padding: 1.5rem 0 1.1rem; margin-top: auto; text-align: center; }
-.agent-welcome h1 { font-size: clamp(1.35rem, 3.5vw, 2.1rem); letter-spacing: -.025em; }
-.messages { display: grid; gap: .85rem; flex: 1; width: min(100%, 1040px); margin-inline: auto; overflow: auto; min-height: 0; align-content: start; padding: 1rem .2rem; }
-.bubble { min-width: 0; padding: .75rem .9rem; border: 1px solid var(--line); border-radius: .75rem; background: var(--surface); }
-.bubble[data-role='user'] { justify-self: end; max-width: 87%; border-color: #cfe3dc; background: #eaf4ef; }
+.agent-welcome h1 { font-size: clamp(1.5rem, 3.7vw, 2.5rem); font-weight: 650; letter-spacing: -.045em; }
+.chat-width { width: min(100%, 980px); margin-inline: auto; }
+.message-scroll { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable both-edges; }
+.messages { display: grid; gap: 1.7rem; padding: 1.4rem .4rem 1.8rem; }
+.chat-message { min-width: 0; display: grid; gap: .75rem; font-size: .98rem; }
+.chat-message[data-role='user'] { justify-self: end; max-width: min(84%, 48rem); }
+.chat-message[data-role='assistant'] { padding-inline: .2rem; }
+.user-bubble { padding: .72rem 1rem; border-radius: 1.15rem 1.15rem .4rem 1.15rem; background: var(--brand-soft); line-height: 1.65; overflow-wrap: anywhere; }
+.turn-meta, .turn-progress, .execution-fold summary { color: var(--muted); font-size: .86rem; }
+.turn-meta, .execution-fold > summary { display: flex; align-items: baseline; flex-wrap: wrap; column-gap: .6rem; }
+.turn-meta [data-outcome="failed"], .execution-fold [data-outcome="failed"] { color: #9a3434; }
+.execution-fold { border-bottom: 1px solid var(--line); padding-bottom: .45rem; }
+.execution-fold > summary { list-style: none; cursor: pointer; padding-block: .2rem; font-weight: 550; }
+.execution-fold > summary::after { content: '›'; margin-left: auto; font-size: 1rem; }
+.execution-fold[open] > summary::after { transform: rotate(90deg); }
+.execution-body { display: grid; gap: .55rem; padding: .2rem .6rem .45rem; border-left: 2px solid #e0ebe8; font-size: .88rem; }
+.message-actions { display: flex; align-items: center; }
 .message-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .message-sources { overflow-wrap: anywhere; }
-.message-sources blockquote p { white-space: pre-wrap; }
-.composer-area { width: min(100%, 1040px); margin: 0 auto; padding: .5rem 0 1rem; }
+.source-entry { padding: .55rem .7rem; border: 1px solid var(--line); border-radius: var(--radius-control); }
+.source-entry summary { font-weight: 550; overflow-wrap: anywhere; }
+.source-entry blockquote { white-space: pre-wrap; margin-bottom: .4rem; }
+.composer-area { position: relative; flex: none; padding: .5rem .4rem .75rem; }
+.jump-to-latest { position: absolute; bottom: calc(100% + .25rem); right: 1rem; z-index: 1; border-radius: 50%; width: 2.35rem; height: 2.35rem; padding: 0; background: var(--surface); box-shadow: 0 3px 12px #213e381a; }
+.composer-metrics { display: flex; justify-content: center; padding-top: .4rem; }
 .is-start .composer-area { max-width: 960px; margin-bottom: auto; }
-.agent-composer { position: relative; display: grid; gap: .35rem; padding: .65rem .7rem .55rem; border: 1px solid #c9d7d8; border-radius: 1rem; background: var(--surface); box-shadow: 0 6px 20px #213e3810; }
-.agent-composer:focus-within { border-color: #83ab9f; }
-.agent-composer textarea { width: 100%; min-height: 4rem; max-height: min(32vh, 14rem); padding: .3rem; border: 0; outline: none; resize: none; overflow-y: auto; overscroll-behavior-y: contain; }
-.composer-bar { display: flex; align-items: flex-end; gap: .5rem; justify-content: space-between; min-width: 0; }
-.composer-options { display: flex; align-items: center; flex-wrap: wrap; gap: .25rem; min-width: 0; }
-.composer-chip { display: inline-flex; align-items: center; gap: .3rem; min-width: 0; max-width: min(100%, 12rem); border: 1px solid transparent; border-radius: .5rem; padding: .3rem .4rem; color: var(--muted); background: #f2f6f5; text-decoration: none; font-size: .82rem; }
-select.composer-chip { display: inline-block; text-overflow: ellipsis; }
-.composer-chip:hover { color: var(--ink); }
+.agent-composer { position: relative; display: grid; gap: .5rem; padding: .75rem .85rem .7rem; border: 1px solid var(--line); border-radius: 1.35rem; background: var(--surface); box-shadow: var(--shadow-float); transition: border-color var(--motion-fast), box-shadow var(--motion-fast); }
+.agent-composer:focus-within { border-color: #87b7ab; box-shadow: 0 0 0 3px #16836c1a, var(--shadow-float); }
+.agent-composer textarea { width: 100%; min-height: 4rem; max-height: min(32vh, 14rem); padding: .35rem .38rem; border: 0; outline: none; resize: none; background: transparent; overflow-y: auto; overscroll-behavior-y: contain; }
+.composer-bar { display: flex; align-items: center; gap: .45rem; justify-content: space-between; min-width: 0; }
+.permission-select { max-width: 100%; }
+.composer-options { display: flex; align-items: center; flex-wrap: wrap; gap: .35rem; min-width: 0; }
+.composer-chip { display: inline-flex; align-items: center; gap: .35rem; min-width: 0; max-width: min(100%, 15rem); border: 1px solid transparent; border-radius: .68rem; padding: .38rem .6rem; color: var(--muted); background-color: var(--surface-soft); text-decoration: none; font-size: .86rem; }
+select.composer-chip { display: inline-block; padding-inline-end: 1.85rem; text-overflow: ellipsis; }
+@supports (appearance: base-select) and selector(::picker(select)) {
+  select.composer-chip { display: inline-flex; padding-inline-end: .55rem; }
+}
+.composer-chip:hover, .composer-chip:focus-visible { color: var(--ink); background-color: var(--brand-soft); }
 .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .send-action { flex: none; padding: .38rem .65rem; border-radius: .6rem; }
 .send-action.primary { display: grid; place-items: center; min-width: 2.2rem; min-height: 2.2rem; padding: 0; font-size: 1.35rem; line-height: 1; }
 .composer-skills { position: relative; }
 .composer-skills summary { list-style: none; }
-.skills-panel, .prompt-picker { position: absolute; left: 0; bottom: calc(100% + .4rem); z-index: 2; width: max-content; max-width: min(100%, 24rem); padding: .45rem; border: 1px solid var(--line); border-radius: .5rem; background: var(--surface); box-shadow: 0 6px 20px #213e3818; }
+.skills-panel, .prompt-picker { position: absolute; left: 0; bottom: calc(100% + .55rem); z-index: 2; width: max-content; max-width: min(100%, 24rem); padding: .55rem; border: 1px solid var(--line); border-radius: var(--radius-control); background: var(--surface); box-shadow: var(--shadow-float); }
 .skills-panel { width: max-content; max-width: min(230px, 50vw); margin: 0; }
 .workspace-preview { padding-top: .4rem; border-top: 1px solid var(--line); font-size: .85rem; }
 .workspace-preview span { min-width: 0; }
 .composer-note { margin: .38rem 0 0; font-size: .85rem; }
 ol { margin: .3rem 0 0; padding-left: 1.35rem; }
-.outcome-badge[data-outcome="failed"] { background: #f8e6e6; color: #8a2f2f; }
-.outcome-badge[data-outcome="stopped"], .outcome-badge[data-outcome="incomplete"] { background: #f7efdb; color: #77551c; }
-.task-changes { display: grid; gap: .4rem; }
-.task-diff { overflow: auto; max-height: 22rem; }
-.receipt-list { display: grid; gap: .45rem; padding-left: 1.2rem; }
-.receipt-list li > :is(code, small) { margin-left: .45rem; overflow-wrap: anywhere; }
-.receipt-list pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: .25rem 0; }
+
+.execution-timeline { display: grid; gap: .55rem; list-style: none; padding: 0; margin: 0; }
+.execution-timeline > li { position: relative; padding-left: 1.1rem; min-width: 0; }
+.execution-timeline > li::before { position: absolute; top: .56rem; left: .15rem; content: ''; width: .34rem; height: .34rem; background: #73978c; border-radius: 50%; }
+.execution-timeline > li[data-kind="tool"]::before { border-radius: .06rem; background: #9caeb1; }
+.execution-stage { font-weight: 600; }
+.execution-tool summary { cursor: pointer; overflow-wrap: anywhere; }
+.execution-tool summary small { margin-left: .45rem; color: var(--muted); }
+.execution-tool :is(p, pre) { margin: .25rem 0; overflow-wrap: anywhere; }
+.execution-tool pre { white-space: pre-wrap; background: #f3f7f6; padding: .5rem .65rem; border-radius: .4rem; }
 .spinner { width: 1rem; height: 1rem; border: 2px solid #acd2c8; border-top-color: var(--brand); border-radius: 50%; animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
