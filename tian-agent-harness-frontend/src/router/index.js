@@ -1,4 +1,4 @@
-import { createRouter, createWebHashHistory, createWebHistory } from 'vue-router'
+import { createRouter, createWebHistory } from 'vue-router'
 
 const routes = [
   { path: '/', redirect: '/agent' },
@@ -15,7 +15,6 @@ const routes = [
   { path: '/:pathMatch(.*)*', redirect: '/' }
 ]
 
-const history = import.meta.env.MODE === 'desktop' ? createWebHashHistory() : createWebHistory()
-const router = createRouter({ history, routes, scrollBehavior: () => ({ top: 0 }) })
+const router = createRouter({ history: createWebHistory(), routes, scrollBehavior: () => ({ top: 0 }) })
 router.beforeEach(to => { if (to.meta.title) document.title = to.meta.title })
 export default router

@@ -114,5 +114,5 @@ async function run(client, desktop) {
   }
   console.log(`${client}: 5 attachment state and isolation checks passed`)
 }
-(async () => { await run('tian-agent-harness-frontend', false); await run('tian-agent-harness-client', true) })()
+run('tian-agent-harness-frontend', false)
   .catch(error => { console.error(error); process.exitCode = 1 })

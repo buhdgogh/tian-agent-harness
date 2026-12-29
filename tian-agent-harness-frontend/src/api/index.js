@@ -1,69 +1,10 @@
 import axios from 'axios'
 
-export const desktopClient = import.meta.env.MODE === 'desktop' || window.isTauri === true
-export const desktopApiSuggestion = import.meta.env.VITE_DESKTOP_API_BASE_URL?.trim() || ''
-const ENDPOINT_KEY = 'tian-desktop-api-url'
-const SESSION_KEY = 'tian-desktop-session'
-export const savedDesktopApi = desktopClient ? localStorage.getItem(ENDPOINT_KEY) || '' : ''
-export const API_BASE_URL = desktopClient ? savedDesktopApi : import.meta.env.VITE_API_BASE_URL || '/api'
+export const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api'
 
 const request = axios.create({ baseURL: API_BASE_URL, timeout: 120000 })
 const TOKEN_KEY = 'tian-api-token'
-export const getApiToken = () => {
-  if (!desktopClient) return sessionStorage.getItem(TOKEN_KEY) || ''
-  try {
-    const session = JSON.parse(sessionStorage.getItem(SESSION_KEY))
-    return session?.apiUrl === savedDesktopApi ? session.token : ''
-  } catch {
-    return ''
-  }
-}
-
-function normalizeDesktopApi(address) {
-  const value = address.trim()
-  try {
-    const url = new URL(value)
-    if (/^https?:\/\//i.test(value) && !url.username && !url.password && !url.search && !url.hash) {
-      return url.origin + (url.pathname.replace(/\/+$/, '') || '/api')
-    }
-  } catch {
-    // 下面统一显示地址格式提示。
-  }
-  throw new Error('请输入有效的 HTTP 或 HTTPS 后端地址，例如 https://agent.example.com/api。')
-}
-
-export async function connectDesktop(address, token) {
-  const apiUrl = normalizeDesktopApi(address)
-  const credential = token.trim() || (apiUrl === savedDesktopApi ? getApiToken() : '')
-  if (!/^[\x21-\x7e]{24,}$/.test(credential)) {
-    throw new Error('请输入后端管理员分配的访问令牌。')
-  }
-
-  let response
-  try {
-    response = await fetch(apiUrl + '/model-providers', {
-      headers: { Authorization: 'Bearer ' + credential },
-      cache: 'no-store',
-      redirect: 'error',
-      signal: AbortSignal.timeout(10000)
-    })
-  } catch {
-    throw new Error('无法连接后端。请确认地址可达、HTTPS 证书有效，并且服务允许桌面端的跨域请求。')
-  }
-  if (response.status === 401 || response.status === 403) {
-    throw new Error('访问令牌无效或没有工作台权限，请向后端管理员确认。')
-  }
-  if (!response.ok) throw new Error('后端返回 HTTP ' + response.status + '，请核对 API 地址。')
-  const data = await response.json().catch(() => null)
-  if (typeof data?.version !== 'string' || !Array.isArray(data.providers)) {
-    throw new Error('该地址未返回工作台模型配置，请核对后端 API 地址。')
-  }
-
-  // 同一窗口内的令牌只用于通过验证的后端地址。
-  sessionStorage.setItem(SESSION_KEY, JSON.stringify({ apiUrl, token: credential }))
-  localStorage.setItem(ENDPOINT_KEY, apiUrl)
-  return { needsModel: !data.providers.some(provider => provider?.enabled && provider.hasApiKey) }
-}
+export const getApiToken = () => sessionStorage.getItem(TOKEN_KEY) || ''
 
 export const setApiToken = token => {
   if (token.trim()) sessionStorage.setItem(TOKEN_KEY, token.trim())
