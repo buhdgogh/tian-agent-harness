@@ -1,1 +1,0 @@
-"""Desktop workspace request handling."""

@@ -6,7 +6,7 @@
 
 - Node.js 20.19+ 或 22.12+、npm、Rust stable。Windows 上需安装 MSVC C++ Build Tools 和 WebView2 Runtime。[Tauri 环境要求](https://v2.tauri.app/start/prerequisites/)
 - 原生执行引擎支持 Windows 10/11；无需 Docker Desktop。Python、Node 等语言使用本机已安装运行时，命令采用 Windows cmd 语法。
-- Java Spring Boot 由用户或系统独立启动。桌面端默认检查 `http://127.0.0.1:8080/api/health`，要求 HTTP 200 且正文为 `ok`。本仓库的 Spring Boot 默认端口是 `8123`。
+- Java Spring Boot 由用户或系统独立启动。桌面端默认检查 `http://127.0.0.1:8123/api/health`，要求 HTTP 200 且正文为 `ok`。本仓库的 Spring Boot 默认端口是 `8123`。
 
 在 `tian-agent-harness-client` 根目录执行：
 
@@ -16,7 +16,7 @@ $env:TIAN_JAVA_PORT = '8123'    # 按实际 Java 服务端口填写
 npm run tauri dev
 ```
 
-在「配置中心 → 访问配置」填写 Spring Boot 服务的 HTTP/HTTPS URL 和访问令牌，例如 `http://192.168.1.10:8123`、`https://agent.example.com/api` 或 `https://example.com/gateway/api`。末尾未包含 `/api` 时自动补齐；支持域名、IPv4/IPv6、端口和反向代理路径。配置保存在本机，重启自动恢复。未保存配置时，可使用 `TIAN_JAVA_URL`（优先）或旧的 `TIAN_JAVA_PORT`，令牌由 `TIAN_JAVA_TOKEN` 提供。模型 API Key、MCP Token 和工具凭据由 Java 服务管理。Java 服务状态页可手动重试探测。
+在「设置 → 服务连接」填写 Spring Boot 服务的 HTTP/HTTPS URL 和访问令牌，例如 `http://192.168.1.10:8123`、`https://agent.example.com/api` 或 `https://example.com/gateway/api`。末尾未包含 `/api` 时自动补齐；支持域名、IPv4/IPv6、端口和反向代理路径。配置保存在本机，重启自动恢复。未保存配置时，可使用 `TIAN_JAVA_URL`（优先）或旧的 `TIAN_JAVA_PORT`，令牌由 `TIAN_JAVA_TOKEN` 提供。模型 API Key、MCP Token 和工具凭据由 Java 服务管理。「服务状态」页可手动重试探测。
 
 将后端部署到公网后，可将 EXE 分发给其他 Windows 用户；在访问配置中填写该后端 URL 和 `agent.access.admin-token` 即可连接。远程桌面工作区接口要求管理员令牌、桌面请求标识且不接受浏览器 Origin。模型调用在服务端进行，工作区文件操作和 AppContainer 命令执行在使用 EXE 的用户电脑上完成。
 
@@ -39,7 +39,7 @@ npm run tauri dev
 
 也可在同一个 PowerShell 中启动发布版 EXE。配置了 MySQL 后，会话和消息写入 MySQL；连接失败时会提示重试。切换会话数据库不会迁移已有数据。本机 SQLite 始终保存目录授权和 Java 访问配置，防止远程数据库中的路径被当作本机访问授权。Windows 上 Java 访问配置由当前用户的 DPAPI 保护，其他平台将其保存在当前用户私有的应用数据目录。会话按本机安装和 Java 访问身份区分，切回原连接配置时可看到对应历史。
 
-### 与 Web 共享会话
+### 后端会话同步
 
 Agent 问答显示通用范围的共享历史，知识库问答显示知识库范围的共享历史。使用与 Web 相同的 Java 服务和账号，点击「同步历史」，再选择「共享」会话打开或续聊。普通问答由 Java 保存到原会话，Web 重新打开即可看到；桌面 SQLx 缓存会话列表和已打开的消息，Java 离线时仍可查看已缓存内容。共享会话的删除会同步到 Java。
 
@@ -74,7 +74,7 @@ Windows 实现直接调用 CreateAppContainerProfile、SECURITY_CAPABILITIES、C
 
 ### 审阅和撤销本次执行
 
-- Java 和 Python 后端沿用同一工作区工具协议。Rust 弹出原生确认，展示即将修改或删除的文件路径，或者完整的待执行命令。命令在只读项目目录中运行，依赖写入项目目录的构建步骤会受限。
+- 桌面端与后端通过工作区工具协议交换请求和回执。Rust 弹出原生确认，展示即将修改或删除的文件路径，或者完整的待执行命令。命令在只读项目目录中运行，依赖写入项目目录的构建步骤会受限。
 - Agent 回复展示本次执行的逐文件 Diff，以及测试的命令、退出码、标准输出和错误输出。写入前后的文本快照保存在本机应用数据目录。默认支持最多 32 个文件，每个文件不超过 64 KiB。
 - 「撤销本次改动」按本次执行的文件记录恢复，并在恢复前检查当前内容。如果用户或其他任务已经改过其中的文件，界面会提示冲突。撤销通过 Rust 直接恢复文件，对工作区原有的未提交内容有效。
 

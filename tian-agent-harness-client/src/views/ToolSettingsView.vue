@@ -17,7 +17,7 @@ const tools: { id: api.ToolCredential; title: string; label: string; detail: str
 const labels: Record<api.CredentialStatus, string> = { PERSONAL: '已配置', DEVELOPMENT: '开发配置', UNCONFIGURED: '未配置' }
 const status = ref<Record<api.ToolCredential, api.CredentialStatus>>()
 const inputs = reactive({ mineru: '', search: '' })
-const baseUrl = ref('http://127.0.0.1:8080/api/')
+const baseUrl = ref('http://127.0.0.1:8123/api/')
 const token = ref('')
 const clearToken = ref(false)
 const hasToken = ref(false)
