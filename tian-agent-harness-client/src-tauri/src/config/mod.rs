@@ -1,6 +1,6 @@
 use std::{env, fmt, time::Duration};
 
-const DEFAULT_PORT: u16 = 8080;
+pub const DEFAULT_PORT: u16 = 18080;
 
 pub struct JavaConfig {
     port: u16,

@@ -1,24 +1,24 @@
 # Tian Agent Harness 工作台 桌面端
 
-桌面端使用 Tauri 2、Rust、Vue 3、TypeScript、Vite、Pinia 和 Vue Router。Vue 通过 Tauri command 请求 Rust 执行操作。Rust 使用 Windows AppContainer 与 Job Object 执行原生命令，使用 HTTP 调用独立运行的 Spring Boot 服务。代码执行不再依赖 Docker。
+桌面端使用 Tauri 2、Rust、Vue 3、TypeScript、Vite、Pinia 和 Vue Router。Vue 通过 Tauri command 请求 Rust 执行操作。Rust 使用 Windows AppContainer 与 Job Object 执行原生命令，使用 HTTP 调用独立运行的 Python FastAPI 服务。代码执行不再依赖 Docker。
 
 ## 环境和启动
 
 - Node.js 20.19+ 或 22.12+、npm、Rust stable。Windows 上需安装 MSVC C++ Build Tools 和 WebView2 Runtime。[Tauri 环境要求](https://v2.tauri.app/start/prerequisites/)
 - 原生执行引擎支持 Windows 10/11；无需 Docker Desktop。Python、Node 等语言使用本机已安装运行时，命令采用 Windows cmd 语法。
-- Java Spring Boot 由用户或系统独立启动。桌面端默认检查 `http://127.0.0.1:8080/api/health`，要求 HTTP 200 且正文为 `ok`。本仓库的 Spring Boot 默认端口是 `8123`。
+- Python FastAPI 由用户或系统独立启动。桌面端默认检查 `http://127.0.0.1:18080/api/health`，要求 HTTP 200 且正文为 `ok`。
 
 在 `tian-agent-harness-client` 根目录执行：
 
 ```powershell
 npm ci
-$env:TIAN_JAVA_PORT = '8123'    # 按实际 Java 服务端口填写
+$env:TIAN_JAVA_PORT = '18080'    # 按实际 Python 服务端口填写
 npm run tauri dev
 ```
 
-在「配置中心 → 访问配置」填写 Spring Boot 服务的 HTTP/HTTPS URL 和访问令牌，例如 `http://192.168.1.10:8123`、`https://agent.example.com/api` 或 `https://example.com/gateway/api`。末尾未包含 `/api` 时自动补齐；支持域名、IPv4/IPv6、端口和反向代理路径。配置保存在本机，重启自动恢复。未保存配置时，可使用 `TIAN_JAVA_URL`（优先）或旧的 `TIAN_JAVA_PORT`，令牌由 `TIAN_JAVA_TOKEN` 提供。模型 API Key、MCP Token 和工具凭据由 Java 服务管理。Java 服务状态页可手动重试探测。
+在「设置 → 服务连接」填写 Python FastAPI 服务的 HTTP/HTTPS URL 和访问令牌，例如 `http://192.168.1.10:18080`、`https://agent.example.com/api` 或 `https://example.com/gateway/api`。末尾未包含 `/api` 时自动补齐；支持域名、IPv4/IPv6、端口和反向代理路径。配置保存在本机，重启自动恢复。未保存配置时，可使用 `TIAN_JAVA_URL`（优先）或旧的 `TIAN_JAVA_PORT`，令牌由 `TIAN_JAVA_TOKEN` 提供。模型 API Key、MCP Token 和工具凭据由 Python 后端管理。「服务状态」页可手动重试探测。
 
-将后端部署到公网后，可将 EXE 分发给其他 Windows 用户；在访问配置中填写该后端 URL 和 `agent.access.admin-token` 即可连接。远程桌面工作区接口要求管理员令牌、桌面请求标识且不接受浏览器 Origin。模型调用在服务端进行，工作区文件操作和 AppContainer 命令执行在使用 EXE 的用户电脑上完成。
+将后端部署到公网后，可将 EXE 分发给其他 Windows 用户；在访问配置中填写该后端 URL 和 `TIAN_ADMIN_TOKEN` 即可连接。远程桌面工作区接口要求管理员令牌、桌面请求标识且不接受浏览器 Origin。模型调用在服务端进行，工作区文件操作和 AppContainer 命令执行在使用 EXE 的用户电脑上完成。
 
 `npm run build` 检查前端类型并生成生产资源。以下命令可生成独立桌面可执行文件。Windows 产物位于 `src-tauri/target/release/tian-agent-harness-desktop.exe`：
 
@@ -37,11 +37,11 @@ $env:TIAN_DESKTOP_MYSQL_URL = 'mysql://USER:PASSWORD@127.0.0.1:13306/tian_agent_
 npm run tauri dev
 ```
 
-也可在同一个 PowerShell 中启动发布版 EXE。配置了 MySQL 后，会话和消息写入 MySQL；连接失败时会提示重试。切换会话数据库不会迁移已有数据。本机 SQLite 始终保存目录授权和 Java 访问配置，防止远程数据库中的路径被当作本机访问授权。Windows 上 Java 访问配置由当前用户的 DPAPI 保护，其他平台将其保存在当前用户私有的应用数据目录。会话按本机安装和 Java 访问身份区分，切回原连接配置时可看到对应历史。
+也可在同一个 PowerShell 中启动发布版 EXE。配置了 MySQL 后，会话和消息写入 MySQL；连接失败时会提示重试。切换会话数据库不会迁移已有数据。本机 SQLite 始终保存目录授权和 后端访问配置，防止远程数据库中的路径被当作本机访问授权。Windows 上 后端访问配置由当前用户的 DPAPI 保护，其他平台将其保存在当前用户私有的应用数据目录。会话按本机安装和 后端访问身份区分，切回原连接配置时可看到对应历史。
 
-### 与 Web 共享会话
+### 后端会话同步
 
-Agent 问答显示通用范围的共享历史，知识库问答显示知识库范围的共享历史。使用与 Web 相同的 Java 服务和账号，点击「同步历史」，再选择「共享」会话打开或续聊。普通问答由 Java 保存到原会话，Web 重新打开即可看到；桌面 SQLx 缓存会话列表和已打开的消息，Java 离线时仍可查看已缓存内容。共享会话的删除会同步到 Java。
+Agent 问答和知识库问答分别读取后端的普通会话和知识库会话。点击「同步历史」即可加载当前账号的记录，离线时可查看桌面端已缓存的消息。
 
 本机文件操作、命令、回执、工作区路径和目录授权保存在桌面端。同一共享会话叠加的本机执行结果仅在本机显示。
 
@@ -62,7 +62,7 @@ Agent 问答显示通用范围的共享历史，知识库问答显示知识库�
 | 第一行 /write docs/notes.txt，下一行输入正文 | 写入文件，父目录须已存在 |
 | /exec echo hello | 选择「完全权限」并确认后，在新的 AppContainer 受限进程中运行 Windows cmd 命令 |
 
-普通问题仍由 Java Agent 回答。工作区任务按需调用勘查、修改、测试、复核角色，也可指定角色与顺序。文件片段、相对路径和测试输出会通过 Java 发送给配置的模型。
+普通问题仍由 Python Agent 回答。工作区任务按需调用勘查、修改、测试、复核角色，也可指定角色与顺序。文件片段、相对路径和测试输出会通过 Python 后端 发送给配置的模型。
 
 同一 Windows 登录会话中，工作区文件写入与沙箱命令共用磁盘卷互斥锁，包含指向同一目录或嵌套目录的不同聊天会话。写入遇到占用时会返回 `WORKSPACE_BUSY`。修改已读取的文件时会校验当前内容和本会话读取的版本，遇到版本变化、原文无法唯一匹配或新建文件同名时会返回 `FILE_CONFLICT`。重新读取文件后可以基于最新内容提交修改。
 
@@ -74,7 +74,7 @@ Windows 实现直接调用 CreateAppContainerProfile、SECURITY_CAPABILITIES、C
 
 ### 审阅和撤销本次执行
 
-- Java 和 Python 后端沿用同一工作区工具协议。Rust 弹出原生确认，展示即将修改或删除的文件路径，或者完整的待执行命令。命令在只读项目目录中运行，依赖写入项目目录的构建步骤会受限。
+- 桌面端与后端通过工作区工具协议交换请求和回执。Rust 弹出原生确认，展示即将修改或删除的文件路径，或者完整的待执行命令。命令在只读项目目录中运行，依赖写入项目目录的构建步骤会受限。
 - Agent 回复展示本次执行的逐文件 Diff，以及测试的命令、退出码、标准输出和错误输出。写入前后的文本快照保存在本机应用数据目录。默认支持最多 32 个文件，每个文件不超过 64 KiB。
 - 「撤销本次改动」按本次执行的文件记录恢复，并在恢复前检查当前内容。如果用户或其他任务已经改过其中的文件，界面会提示冲突。撤销通过 Rust 直接恢复文件，对工作区原有的未提交内容有效。
 
@@ -84,8 +84,8 @@ Agent 写入或删除文件后，对应回复会自动显示「本次文件改�
 
 | 现象 | 检查方法 |
 | --- | --- |
-| Java 不可用 | 显式本地文件/命令操作仍可使用；模型问答需要恢复 Java |
-| Java 返回 401 或 403 | 检查访问令牌和账号权限 |
+| Python 后端不可用 | 显式本地文件/命令操作仍可使用；模型问答需要恢复后端连接 |
+| 后端返回 401 或 403 | 检查访问令牌和账号权限 |
 | 原生沙箱不可用 | 在工作区点击「检测原生沙箱」，查看 AppContainer 创建或实际执行自检错误 |
 | 部分 cmd 内置文件管理命令返回拒绝访问 | AppContainer 对部分 Windows API 有兼容性限制；文件遍历使用工作区文件树，修改和删除可使用 Python/Node 文件 API，不转到宿主机绕过隔离 |
 | 找不到 Python / Node | 确认桌面端启动时 PATH 中存在真实 python.exe / node.exe，WindowsApps 执行别名不作为运行时 |

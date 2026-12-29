@@ -1,2 +1,0 @@
-Tian Agent Harness 工作台
-Spring Boot ${spring-boot.version}

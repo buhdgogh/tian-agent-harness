@@ -250,8 +250,8 @@ impl JavaClient {
         match self.connection().await {
             Ok(config) => config.access(),
             Err(_) => Access {
-                port: 8080,
-                base_url: "http://127.0.0.1:8080/api/".into(),
+                port: crate::config::DEFAULT_PORT,
+                base_url: format!("http://127.0.0.1:{}/api/", crate::config::DEFAULT_PORT),
                 has_token: false,
             },
         }
