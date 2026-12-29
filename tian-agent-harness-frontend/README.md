@@ -1,13 +1,13 @@
 # Tian Agent Harness 工作台 Web 端
 
-基于 Vue 3 + Vite 的单页面应用，面向医疗信息解释、危险信号识别、循证检索和临床安全复核。系统只提供信息与沟通支持，不能替代医生诊断、药师审方或急救服务。
+基于 Vue 3 + Vite 的 Agent 工作台，支持流式问答、知识库检索、Wiki 图谱、工具配置和运行日志。医疗空间提供循证信息与沟通支持，诊断、审方和急救由专业人员负责。
 
 ## 页面
 
-- `/medical`：流式医疗信息问答、RAG、工具增强和结构化循证安全报告
-- `/medical-agent`：安全分诊、证据检索、临床安全复核三阶段 Agent
-- `/knowledge-base`：医疗文档元数据上传、异步索引和带来源问答
-- `/tasks`：医疗工作流进度与人工审核状态
+- `/agent` 提供通用 Agent 问答，也可选择知识库进行带来源的问答。旧医疗问答路由继续指向此页。
+- `/knowledge-base` 管理文档上传和异步索引，`/wiki` 浏览知识页面和引用图谱。
+- `/agent-runs` 查看 Agent 运行日志、Trace 和关联任务。
+- `/model-settings`、`/mcp-settings`、`/agent-presets`、`/tool-settings` 管理模型、工具和个人配置。
 
 所有 AI 对话内容均按 Markdown 渲染，并在插入页面前使用 DOMPurify 清洗。健康问题只通过 POST 请求体提交，不会出现在 URL 中；流式请求支持主动停止并保留不完整结果。
 
@@ -30,7 +30,9 @@ Nginx 配置包含适用于 POST SSE 的关闭缓冲与长连接设置。
 
 ## Windows 桌面端
 
-桌面端共用 Vue 页面和 Java API。启动 Java 后端后，在本目录运行以下命令，Tauri 会启动端口 3000 上的 Vite。若已有 Web 开发服务占用该端口，先停止该实例。
+Windows 桌面应用的日常开发和打包入口见[独立桌面端 README](../tian-agent-harness-client/README.md)。以下命令适用于本目录中的旧桌面入口。
+
+旧桌面入口共用此处的 Vue 页面和 Java API。启动 Java 后端后，在本目录运行以下命令，Tauri 会启动端口 3000 上的 Vite。若已有 Web 开发服务占用该端口，先停止该实例。
 
 ### 调试和打包
 

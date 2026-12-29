@@ -33,6 +33,7 @@ pub struct AgentRequest {
     #[serde(default)]
     permission_mode: PermissionMode,
     target_workspace: Option<TargetWorkspace>,
+    retry_operation: Option<String>,
     #[serde(default)]
     recent_requests: Vec<String>,
     #[serde(default)]
@@ -41,7 +42,7 @@ pub struct AgentRequest {
 
 #[derive(Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-enum PermissionMode {
+pub(crate) enum PermissionMode {
     ViewOnly,
     #[default]
     WorkspaceWrite,
@@ -50,7 +51,7 @@ enum PermissionMode {
 }
 
 impl PermissionMode {
-    fn access(self) -> WorkspaceAccess {
+    pub(crate) fn access(self) -> WorkspaceAccess {
         WorkspaceAccess {
             write: matches!(self, Self::WorkspaceWrite | Self::Full),
             commands: matches!(self, Self::Full),
@@ -181,7 +182,21 @@ pub async fn run_agent(
             let outcome = directory
                 .as_ref()
                 .map_or_else(|error| error.code, |_| "approved");
-            audit.record_workspace("run_workspace_authorize", outcome, start, None, &scope);
+            audit.record_workspace(
+                "run_workspace_authorize",
+                outcome,
+                start,
+                Some(&request.request_id),
+                &scope,
+            );
+            emit(
+                "workspace_authorization",
+                json!({
+                    "status": outcome, "path": scope.path, "validity": "run",
+                    "write": scope.write, "commands": scope.commands
+                }),
+            )
+            .map_err(AgentError::Java)?;
             let directory = directory.map_err(AgentError::Java)?;
             if abort.is_aborted() {
                 return Err(AgentError::Java(cancelled()));
@@ -220,12 +235,18 @@ pub async fn run_agent(
                 return Ok(());
             }
             let payload = agent_payload(&request, true);
+            let device = storage
+                .scope(&client)
+                .await
+                .map_err(|error| AgentError::Java(JavaError::new(error.code, error.message)))?;
             match Abortable::new(
                 client.stream_agent(
                     &audit,
                     &payload,
                     Some(workspace),
-                    None,
+                    Some(&device),
+                    request.retry_operation.as_deref(),
+                    true,
                     journal.as_ref().map(|journal| (&app, journal)),
                     |event, data| {
                         match event {
@@ -392,6 +413,8 @@ pub async fn run_agent(
             &payload,
             workspace.clone(),
             workspace_device.as_deref(),
+            request.retry_operation.as_deref(),
+            false,
             journal.as_ref().map(|journal| (&app, journal)),
             |event, data| {
                 if event == "run" {
@@ -494,7 +517,11 @@ fn cancelled() -> JavaError {
 }
 
 fn agent_payload(request: &AgentRequest, target: bool) -> Value {
-    let mut message = if target {
+    let explicit_resume = request
+        .message
+        .strip_prefix("/resume ")
+        .is_some_and(|id| id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let mut message = if target && !explicit_resume {
         format!(
             "本轮使用单独授权的目标工作区。Windows 原生沙箱已绑定目标目录，请使用相对路径完成本轮文件操作或测试。\n{}",
             request.message
@@ -502,7 +529,7 @@ fn agent_payload(request: &AgentRequest, target: bool) -> Value {
     } else {
         request.message.clone()
     };
-    if !request.knowledge_only {
+    if !request.knowledge_only && !explicit_resume {
         if let Some(guidance) = request.permission_mode.guidance() {
             message = format!("{guidance}\n\n{message}");
         }
@@ -544,8 +571,19 @@ fn forward_agent_event(
                 .and_then(Value::as_str)
                 .unwrap_or("Java Agent 执行失败。"),
         )),
-        "run" | "usage" | "route" | "task" | "thinking" | "tools" | "delta" | "done"
-        | "workspace_ready" | "workspace_tool" | "workspace_receipt" => emit(event, data),
+        "run"
+        | "usage"
+        | "route"
+        | "task"
+        | "thinking"
+        | "tools"
+        | "delta"
+        | "done"
+        | "workspace_ready"
+        | "workspace_tool"
+        | "workspace_receipt"
+        | "workspace_checkpoint"
+        | "workspace_confirmation" => emit(event, data),
         _ => Ok(()),
     }
 }
@@ -604,9 +642,16 @@ async fn approve_target(
         "只读"
     };
     let commands = if scope.commands { "允许" } else { "禁止" };
+    let started = Instant::now();
     let approved = app.dialog().message(format!(
-        "目标目录\n{directory}\n\n文件权限：{mode}\n运行命令：{commands}\n\n此授权仅用于本轮请求。"
+        "目标目录\n{directory}\n\n文件权限：{mode}\n运行命令：{commands}\n\n请在 40 秒内确认。授权仅在本轮请求内有效，完成或停止后失效。"
     )).title("授权 Agent 使用目标工作区").buttons(MessageDialogButtons::OkCancelCustom("授权本轮".into(), "取消".into())).blocking_show();
+    if started.elapsed() >= std::time::Duration::from_secs(40) {
+        return Err(JavaError::new(
+            "target_workspace_declined",
+            "目标工作区授权已超时，本轮任务未执行。",
+        ));
+    }
     if !approved {
         return Err(denied());
     }
@@ -719,7 +764,17 @@ async fn execute_local(
 ) -> Result<(String, &'static str, Option<crate::sandbox::ExecResult>), SandboxError> {
     match operation {
         Local::Exec(command) => {
-            let result = manager.exec_approved(app, id, command, false).await?;
+            let result = manager
+                .exec_approved(app, id, command, false, |approved| {
+                    app.state::<Audit>().record(
+                        "sandbox",
+                        "workspace_command_authorize",
+                        if approved { "approved" } else { "denied" },
+                        Instant::now(),
+                        None,
+                    );
+                })
+                .await?;
             let text = format!(
                 "退出码 {}\n\n标准输出\n{}\n\n标准错误\n{}{}",
                 result.exit_code,

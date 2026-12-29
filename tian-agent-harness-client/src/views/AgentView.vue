@@ -143,7 +143,7 @@ const messages = computed(() => currentSession.value ? sessions.messages(chatId.
 const conversationTab = ref<'chat' | 'runs' | 'wiki'>('chat')
 const selectedLog = ref('')
 const sessionLogs = computed(() => messages.value.flatMap((message, index, thread) => {
-  if (message.role !== 'assistant' || !(message.runId || message.taskId || message.steps?.length || message.receipts?.length)) return []
+  if (message.role !== 'assistant' || !(message.runId || message.taskId || message.steps?.length || message.receipts?.length || message.workspaceAuthorization)) return []
   const previous = thread[index - 1]
   const title = previous?.role === 'user' ? previous.content.trim().slice(0, 90) : ''
   return [{ ...message, title: title || '运行记录' }]
@@ -388,7 +388,15 @@ async function refreshJava() {
   }
 }
 
+function unconfirmedCommand(message: api.ChatMessage): string | undefined {
+  if (!message.recovery || !message.outcome || message.outcome === 'completed') return
+  const latest = message.executionTimeline?.filter(entry => entry.kind === 'tool' && entry.name === 'workspace_test').at(-1)
+  if (latest?.kind === 'tool' && latest.receiptIndex == null) return latest.call?.command || undefined
+}
+
 function outcomeLabel(message: api.ChatMessage): string {
+  if (message.recovery?.confirmation || unconfirmedCommand(message)) return '需要确认'
+  if (message.recovery && message.outcome && message.outcome !== 'completed') return '已中断'
   switch (message.outcome) {
     case 'completed': return message.receipts?.some(item => !item.ok) ? '执行结束 · 有工具失败' : '已完成'
     case 'failed': return '执行失败'
@@ -447,9 +455,12 @@ function attachmentUploaded() {
   const session = currentSession.value
   if (session) { session.sharedChatId ||= session.id; sessions.schedule(session.id) }
 }
-async function send(target?: api.WorkspaceTargetRequest) {
+async function send(target?: api.WorkspaceTargetRequest, resume?: api.ChatMessage, retryOperation?: string) {
+  const recovery = resume?.recovery
+  if (resume && !recovery) return
+  target = recovery?.target ?? target
   if (attachments.value?.pending) { notice.value = '请等待附件上传或解析完成后再发送。'; return }
-  const message = draft.value
+  const message = recovery ? "/resume " + recovery.id : draft.value
   const compact = message.trim()
   if (busy.value || loadingHistory.value || (!props.knowledgeOnly && location.value.pending) || !compact) return
   if (!target && !props.knowledgeOnly && workspaceLabel.value && inferTarget(compact)) {
@@ -472,10 +483,10 @@ async function send(target?: api.WorkspaceTargetRequest) {
     id: chatId.value, title: compact.slice(0, 32), spaceId: spaceId.value, knowledgeOnly: props.knowledgeOnly,
   })
   const thread = sessions.messages(session.id)
-  const provider = modelId.value || undefined
+  const provider = recovery ? recovery.modelProviderId : modelId.value || undefined
   session.modelProviderId = provider
   const chosenSkills = [...skillIds.value]
-  const mode = props.knowledgeOnly ? undefined : permissionMode.value
+  const mode = recovery ? recovery.permissionMode : props.knowledgeOnly ? undefined : permissionMode.value
   const recentRequests = canRouteWorkspace ? thread.filter(item => item.role === 'user').slice(-3).map(item => item.content.slice(0, 700)) : undefined
   const recentMessages = canRouteWorkspace ? conversationContext(thread) : undefined
   if (!thread.length) {
@@ -484,16 +495,22 @@ async function send(target?: api.WorkspaceTargetRequest) {
   }
   if (!props.knowledgeOnly && !session.workspacePath && workspaceState.path) session.workspacePath = workspaceState.path
   notice.value = ''
-  draft.value = ''
+  if (!recovery) draft.value = ''
   const localOnly = local || !!target
   const started = performance.now()
   followingLatest.value = true
-  thread.push({ id: api.newId(), role: 'user', content: message, localOnly },
+  if (!resume) thread.push({ id: api.newId(), role: 'user', content: message, localOnly },
     { id: api.newId(), role: 'assistant', content: '', steps: [], executionTimeline: [], localOnly })
-  const input = thread[thread.length - 2]
-  const output = thread[thread.length - 1]
+  const output = resume ?? thread[thread.length - 1]
+  const input = thread[thread.indexOf(output) - 1]
+  output.outcome = undefined
+  output.outcomeDetail = undefined
+  output.steps ??= []
+  output.executionTimeline ??= []
+  let firstResumedDelta = Boolean(resume)
+  let confirmationReceived = false
   sessions.runs.set(session.id, {
-    id: api.newId(), polling: new AbortController(), local,
+    id: recovery?.requestId ?? api.newId(), messageId: output.id, polling: new AbortController(), local,
     phase: local ? '准备 Windows 原生工作区操作' : canRouteWorkspace ? '判断是否使用工作区' : '检查 Java 服务并识别意图',
   })
   const request = sessions.runs.get(session.id)!
@@ -505,11 +522,24 @@ async function send(target?: api.WorkspaceTargetRequest) {
     await api.streamAgentDispatch({
       requestId: request.id, message, chatId: session.id, sharedChatId: session.sharedChatId || undefined, spaceId: session.spaceId || undefined,
       modelProviderId: provider, skillIds: chosenSkills, knowledgeOnly: props.knowledgeOnly, recentRequests, recentMessages,
-      permissionMode: mode, targetWorkspace: target,
+      permissionMode: mode, targetWorkspace: target, retryOperation,
     }, ({ event, data }) => {
       sessions.schedule(session.id)
       switch (event) {
         case 'run': output.runId = data.runId; break
+        case 'workspace_checkpoint':
+          output.recovery = { id: data.id, requestId: request.id, permissionMode: mode, modelProviderId: provider,
+            target, confirmation: recovery?.confirmation }
+          void sessions.save(session.id).catch(() => {})
+          break
+        case 'workspace_confirmation':
+          confirmationReceived = true
+          if (output.recovery?.id === data.id) {
+            output.recovery.confirmation = data
+            void sessions.save(session.id).catch(() => {})
+          }
+          break
+        case 'workspace_authorization': output.workspaceAuthorization = data; break
         case 'usage': output.usage = data; break
         case 'workspace_ready':
           workspaceState.sandbox = data
@@ -520,7 +550,8 @@ async function send(target?: api.WorkspaceTargetRequest) {
         case 'workspace_cleanup_failed': output.cleanupWarning = data.message; break
         case 'workspace_changes':
           output.changes = data
-          input.localOnly = output.localOnly = true
+          if (input?.role === 'user') input.localOnly = true
+          output.localOnly = true
           break
         case 'workspace_tool':
           output.executionTimeline?.push({ kind: 'tool', name: data.operation, call: data })
@@ -535,7 +566,10 @@ async function send(target?: api.WorkspaceTargetRequest) {
         }
         case 'route':
           output.workspace = data.strategy === 'WORKSPACE_TEAM'
-          if (output.workspace) input.localOnly = output.localOnly = true
+          if (output.workspace) {
+            if (input?.role === 'user') input.localOnly = true
+            output.localOnly = true
+          }
           output.route = output.workspace ? (data.workspaceRoles?.length === 1 ? '工作区 Agent' : '工作区多 Agent')
             : data.strategy === 'SANDBOX' ? 'Windows 原生工作区' : data.requiresWorkflow ? '工作流' : data.strategy || 'Java Agent'
           break
@@ -551,7 +585,10 @@ async function send(target?: api.WorkspaceTargetRequest) {
           }
           break
         }
-        case 'delta': output.content += data.text; break
+        case 'delta':
+          if (firstResumedDelta) { output.content = ''; firstResumedDelta = false }
+          output.content += data.text
+          break
         case 'task':
           task = data
           output.taskId = data.id
@@ -579,6 +616,7 @@ async function send(target?: api.WorkspaceTargetRequest) {
       else if (!api.taskDone(result)) output.outcome = 'incomplete'
     }
     output.outcome ??= 'completed'
+    if (output.outcome === 'completed') output.recovery = undefined
     if ((!output.localOnly || (output.workspace && !target && !local)) && output.outcome === 'completed') session.sharedChatId ||= session.id
     if (!output.content.trim() && !output.receipts?.length) output.outcomeDetail = '本轮没有返回可展示的结果。'
   } catch (error) {
@@ -586,7 +624,7 @@ async function send(target?: api.WorkspaceTargetRequest) {
     const declined = code === 'target_workspace_declined'
     const cancelled = request.polling.signal.aborted || code === 'agent_cancelled' || declined
     const interrupted = ['java_unavailable', 'java_timeout', 'java_response', 'agent_delivery_incomplete'].includes(code)
-    output.outcome = cancelled ? 'stopped' : interrupted ? 'incomplete' : 'failed'
+    output.outcome = confirmationReceived || interrupted || (recovery && !cancelled) ? 'incomplete' : cancelled ? 'stopped' : 'failed'
     output.outcomeDetail = declined ? errorText(error) : cancelled
       ? (task ? '已停止等待，后台工作流状态可在运行日志中查看。' : '已停止后续执行。下方保留已收到的执行结果。')
       : errorText(error)
@@ -718,7 +756,7 @@ watch(visibleSessions, items => {
             :aria-label="item.role === 'user' ? '你' : '助手'">
             <p v-if="item.role === 'user'" class="message-text user-bubble">{{ item.content.trimEnd() }}</p>
             <template v-else>
-              <p v-if="busy && item === messages.at(-1) && !item.outcome" class="row turn-progress" role="status">
+              <p v-if="busy && activeRun?.messageId === item.id && !item.outcome" class="row turn-progress" role="status">
                 <span class="spinner" aria-hidden="true"></span>{{ phase }}
               </p>
               <details v-if="hasExecutionDetails(item)" class="execution-fold">
@@ -780,6 +818,31 @@ watch(visibleSessions, items => {
               <p v-else-if="item.outcome" class="turn-meta">
                 <span :data-outcome="item.outcome">{{ outcomeLabel(item) }}</span>
                 <span v-if="item.elapsedMs != null">{{ elapsedLabel(item.elapsedMs) }}</span>
+              </p>
+              <div v-if="item.recovery && item.outcome && item.outcome !== 'completed'" class="turn-meta stack" role="status">
+                <template v-if="item.recovery.confirmation">
+                  <strong>需要确认</strong>
+                  <span>{{ item.recovery.confirmation.message }}</span>
+                  <code v-if="item.recovery.confirmation.command">{{ item.recovery.confirmation.command }}</code>
+                  <span v-if="item.recovery.confirmation.retryKey">请先检查原命令是否生效。重试会重新打开命令授权框。</span>
+                  <button v-if="item.recovery.confirmation.retryKey" type="button" class="secondary" :disabled="busy"
+                    @click="send(undefined, item, item.recovery.confirmation.retryKey)">重新授权并重试命令</button>
+                </template>
+                <template v-else-if="unconfirmedCommand(item)">
+                  <strong>需要确认</strong>
+                  <span>当前会话未收到命令回执。先查询后端检查点，确认是否已经保存结果。</span>
+                  <code>{{ unconfirmedCommand(item) }}</code>
+                  <button type="button" class="secondary" :disabled="busy" @click="send(undefined, item)">核对并继续</button>
+                </template>
+                <template v-else>
+                  <strong>可继续</strong>
+                  <span>从检查点继续，跳过已有持久化结果的步骤。</span>
+                  <button type="button" class="secondary" :disabled="busy" @click="send(undefined, item)">继续本轮任务</button>
+                </template>
+              </div>
+              <p v-if="item.workspaceAuthorization && !item.targetWorkspace" class="muted">
+                目标工作区授权 {{ item.workspaceAuthorization.status === 'approved' ? '已通过 · 仅本轮有效' : '未通过' }}
+                <code v-if="item.workspaceAuthorization.path">{{ item.workspaceAuthorization.path }}</code>
               </p>
               <p v-if="item.cleanupWarning" class="error" role="alert">{{ item.cleanupWarning }}</p>
               <MarkdownMessage v-if="item.content.trim()" :content="item.content" />

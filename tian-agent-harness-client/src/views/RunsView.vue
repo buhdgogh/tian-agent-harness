@@ -167,12 +167,16 @@ watch([() => localLog.value?.id, () => localLog.value?.runId, () => localLog.val
           <h3>执行路径</h3>
           <ol><li v-for="(step, index) in localLog.steps" :key="index">{{ step }}</li></ol>
         </template>
+        <p v-if="localLog.workspaceAuthorization">
+          目标工作区授权 · {{ localLog.workspaceAuthorization.status === 'approved' ? '准许，仅本轮有效' : '未准许' }}
+          <code v-if="localLog.workspaceAuthorization.path">{{ localLog.workspaceAuthorization.path }}</code>
+        </p>
         <details v-for="(receipt, index) in localLog.receipts" :key="index">
           <summary>{{ receipt.command || receipt.path || receipt.operation }} · {{ receipt.ok ? '成功' : '失败' }}</summary>
           <p v-if="receipt.exitCode != null">退出码 {{ receipt.exitCode }}</p>
           <pre v-if="receipt.stdout || receipt.stderr || receipt.error">{{ [receipt.stdout, receipt.stderr, receipt.error].filter(Boolean).join('\n') }}</pre>
         </details>
-        <p v-if="!loadingSession && !error && !task && !localLog.steps?.length && !localLog.receipts?.length" class="empty">本轮暂无可展示的日志详情。</p>
+        <p v-if="!loadingSession && !error && !task && !localLog.steps?.length && !localLog.receipts?.length && !localLog.workspaceAuthorization" class="empty">本轮暂无可展示的日志详情。</p>
       </section>
       <section v-if="current" class="panel stack" aria-label="运行详情" tabindex="0">
         <div class="row spread"><h2>{{ current.kind }}</h2><span class="badge">{{ current.status }}</span></div>

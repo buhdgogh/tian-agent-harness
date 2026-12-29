@@ -5,6 +5,7 @@ import com.tianaiagent.domain.agent.adapter.port.AgentDispatchOutput;
 import com.tianaiagent.domain.medical.model.valobj.IntentRoutingDecisionVO;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.tianaiagent.domain.task.service.AsyncTaskCenter.UnconfirmedTool;
 import com.tianaiagent.api.medical.ChatRequest;
 import com.tianaiagent.api.medical.MedicalEvidenceReport;
 import com.tianaiagent.domain.agent.adapter.port.StreamOutput;
@@ -236,6 +237,10 @@ public class AiController {
         String explicitCheckpoint = input.matches("/resume [a-f0-9]{32}") ? input.substring(8) : null;
         if (explicitCheckpoint != null && !auto) throw new IllegalArgumentException("请在原工作区会话中恢复任务");
         boolean resumeRequested = auto && DESKTOP_RESUME_REQUEST.matcher(input).matches();
+        String retryKey = connection.getHeader("X-Tian-Retry-Operation");
+        if (retryKey != null && (explicitCheckpoint == null || retryKey.length() > 200)) {
+            throw new IllegalArgumentException("仅允许通过明确的检查点重试待核对命令");
+        }
         String deviceHeader = connection.getHeader("X-Tian-Workspace-Device");
         String device = deviceHeader != null && deviceHeader.matches("[a-f0-9]{64}") ? deviceHeader : null;
         WorkspaceConversation conversation = workspaceConversation(request, identity);
@@ -265,7 +270,7 @@ public class AiController {
                             }
                             checkpointId = candidates.getFirst();
                         }
-                        runDesktopCheckpoint(request, identity, conversation, run, output, checkpointId, null, "", List.of(), auto, device);
+                        runDesktopCheckpoint(request, identity, conversation, run, output, checkpointId, null, "", List.of(), auto, device, retryKey);
                         output.complete();
                         return null;
                     }
@@ -289,7 +294,7 @@ public class AiController {
                         String skillInstructions = resolveSkills(identity.ownerId(), request.message(), recent, selected, false);
                         var context = new java.util.ArrayList<>(history);
                         context.addAll(supplementalHistory);
-                        runDesktopCheckpoint(request, identity, conversation, run, output, null, plan, skillInstructions, context, auto, device);
+                        runDesktopCheckpoint(request, identity, conversation, run, output, null, plan, skillInstructions, context, auto, device, null);
                     } else {
                         String skillInstructions = resolveSkills(identity.ownerId(), request.message(), recent, selected, conversation.medical());
                         memoryRegistry.touch(ConversationMemoryRegistry.MEDICAL_AGENT, conversation.chatId());
@@ -310,7 +315,7 @@ public class AiController {
 
     private void runDesktopCheckpoint(ChatRequest request, RequestIdentity identity, WorkspaceConversation conversation,
                                       AgentRunAudit.Run run, SseDispatchOutput output, String resumeId,
-                                      DesktopWorkspaceAgent.WorkspacePlan plan, String skills, List<Message> history, boolean auto, String device) {
+                                      DesktopWorkspaceAgent.WorkspacePlan plan, String skills, List<Message> history, boolean auto, String device, String retryKey) {
         String id = resumeId == null ? run.id() : resumeId;
         var task = taskCenter.attachDesktop(id, identity.ownerId(), conversation.chatId(), resumeId != null);
         try {
@@ -340,7 +345,8 @@ public class AiController {
                 }
                 history = restored;
             }
-            task.verifyToolResults();
+            if (resumeId != null) output.send("workspace_checkpoint", Map.of("id", id));
+            if (retryKey == null) task.verifyToolResults();
             localWorkspaces.openDesktop(run.id(), identity.ownerId(), output::desktopWorkspaceRequest);
             output.send("route", Map.of("strategy", "WORKSPACE_TEAM", "workspaceRoles", plan.roles()));
             output.workspacePhase(0, "本轮计划 · " + plan.steps() + " · 检查点 " + id);
@@ -351,7 +357,15 @@ public class AiController {
                 if (resumeId != null && (original == null || path.isBlank() || !original.asText().equals(path))) {
                     throw new ModelUnavailableException("WORKSPACE_RESUME", "恢复需要同一工作区目录和支持检查点的桌面客户端");
                 }
-                if (resumeId == null && !path.isBlank()) task.checkpoint("desktop/workspace", objectMapper.valueToTree(path));
+                if (resumeId == null && !path.isBlank()) {
+                    task.checkpoint("desktop/workspace", objectMapper.valueToTree(path));
+                    if (device != null) output.send("workspace_checkpoint", Map.of("id", id));
+                }
+            }
+            if (retryKey != null) {
+                if (!auto) throw new IllegalArgumentException("需在原工作区重新授权命令");
+                task.allowDesktopCommandRetry(retryKey);
+                task.verifyToolResults();
             }
             if (resumeId != null) output.workspacePhase(0, "已找到原任务，从检查点继续");
             var answer = new StringBuilder();
@@ -367,7 +381,10 @@ public class AiController {
             });
         } catch (RuntimeException failure) {
             try { task.verifyToolResults(); }
-            catch (IllegalStateException uncertain) {
+            catch (UnconfirmedTool uncertain) {
+                var data = objectMapper.createObjectNode().put("id", id).put("message", uncertain.getMessage());
+                if (uncertain.command != null) data.put("retryKey", uncertain.key).put("command", uncertain.command);
+                output.send("workspace_confirmation", data);
                 throw new ModelUnavailableException("WORKSPACE_RESUME", uncertain.getMessage());
             }
             throw failure;

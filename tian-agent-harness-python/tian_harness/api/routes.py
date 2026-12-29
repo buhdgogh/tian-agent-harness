@@ -290,7 +290,8 @@ def create_router(settings: Settings, store: Store) -> APIRouter:
                 async def work():
                     try:
                         async with request.app.state.audit.start(actor.owner, "DESKTOP_WORKSPACE", run_id):
-                            await request.app.state.workflows.desktop(actor.owner, scope, body, run_id, device, emit)
+                            await request.app.state.workflows.desktop(
+                                actor.owner, scope, body, run_id, device, emit, request.headers.get("x-tian-retry-operation"))
                         await emit("done", {})
                     except HTTPException as error:
                         await emit("error", {"message": error.detail, "runId": run_id})

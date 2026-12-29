@@ -2,6 +2,9 @@ package com.tianaiagent.domain.agent.service;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.annotation.JsonInclude;
+import com.tianaiagent.domain.agent.model.entity.AgentRun;
+
+import java.time.Instant;
 import org.springframework.stereotype.Service;
 
 import java.util.UUID;
@@ -116,6 +119,7 @@ public class LocalWorkspaceReads {
         if (session == null || session.desktop != desktop) throw new IllegalStateException("工作区已断开");
         var result = new CompletableFuture<JsonNode>();
         session.pending.put(request.requestId, result);
+        Instant started = Instant.now();
         try {
             if (sessions.get(runId) != session) throw new IllegalStateException("工作区已断开");
             session.send.accept(request);
@@ -126,6 +130,28 @@ public class LocalWorkspaceReads {
                 default -> desktop ? 25 : 15;
             };
             JsonNode reply = result.get(timeout, TimeUnit.SECONDS);
+            if (desktop) {
+                var run = AgentRunContext.current();
+                if (run != null) {
+                    long elapsed = java.time.Duration.between(started, Instant.now()).toMillis();
+                    String authorization = reply.path("authorization").asText();
+                    if ((request.action == Action.PREPARE || request.action == Action.TEST)
+                            && ("APPROVED".equals(authorization) || "DENIED".equals(authorization))) {
+                        boolean target = request.action == Action.PREPARE;
+                        run.event(new AgentRun.Event("TOOL", target ? "workspace_target_authorize" : "workspace_command_authorize",
+                                null, null, authorization, started, elapsed, null, null, null,
+                                target ? "RUN_SCOPE" : "SINGLE_OPERATION", request.requestId, null));
+                    }
+                    if (request.action != Action.PREPARE) {
+                        String reason = reply.path("exitCode").isIntegralNumber()
+                                ? "EXIT_CODE_" + reply.path("exitCode").asInt() : reply.path("errorCode").asText("");
+                        if (!reason.matches("[A-Z0-9_-]{0,40}")) reason = "";
+                        run.event(new AgentRun.Event("TOOL", "workspace_" + request.action.name().toLowerCase(java.util.Locale.ROOT),
+                                null, null, reply.path("ok").asBoolean() ? "SUCCESS" : "FAILED",
+                                started, elapsed, null, null, null, reason, request.requestId, null));
+                    }
+                }
+            }
             if (desktop && request.action != Action.PREPARE) {
                 boolean test = request.action == Action.TEST;
                 session.receipts.add(new Receipt(request.role, request.action, request.path,
@@ -136,6 +162,12 @@ public class LocalWorkspaceReads {
             }
             return reply;
         } catch (TimeoutException e) {
+            var run = AgentRunContext.current();
+            if (desktop && request.action != Action.PREPARE && run != null) {
+                long elapsed = java.time.Duration.between(started, Instant.now()).toMillis();
+                run.event(new AgentRun.Event("TOOL", "workspace_" + request.action.name().toLowerCase(java.util.Locale.ROOT),
+                        null, null, "UNCONFIRMED", started, elapsed, null, null, null, "RECEIPT_TIMEOUT", request.requestId, null));
+            }
             throw new IllegalStateException("工作区工具超时", e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();

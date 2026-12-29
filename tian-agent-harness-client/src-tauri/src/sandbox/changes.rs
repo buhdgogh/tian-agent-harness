@@ -42,7 +42,9 @@ pub(crate) async fn approve(
     };
     if allowed {
         let started = Instant::now();
-        let message = format!("{detail}\n\n工作区：{root}");
+        let message = format!(
+            "{detail}\n\n工作区：{root}\n\n请在 40 秒内确认。授权仅供本次操作使用，开始执行后即失效。"
+        );
         let app = app.clone();
         let approved = tauri::async_runtime::spawn_blocking(move || {
             app.dialog()

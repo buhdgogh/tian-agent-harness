@@ -262,6 +262,17 @@ public class AsyncTaskCenter {
         Object execute(TaskContext context) throws Exception;
     }
 
+    public static final class UnconfirmedTool extends IllegalStateException {
+        public final String key;
+        public final String command;
+
+        UnconfirmedTool(String key, String name, String command) {
+            super("需人工核对：工具 " + name + " 已开始但无持久化结果，已停止自动续跑");
+            this.key = key;
+            this.command = command;
+        }
+    }
+
     public final class TaskContext {
         private final TaskRecord task;
         private TaskContext(TaskRecord task) { this.task = task; }
@@ -297,6 +308,28 @@ public class AsyncTaskCenter {
             }
         }
 
+        private String desktopRetry;
+
+        public void allowDesktopCommandRetry(String key) {
+            synchronized (task) {
+                var entry = task.getCheckpoints().get(key);
+                if (task.getType() != TaskType.DESKTOP_WORKFLOW || !key.startsWith("desktop/role/")
+                        || !key.contains("/tool/") || entry == null || !"STARTED".equals(entry.path("status").asText())
+                        || !"TEST".equals(entry.path("name").asText())) {
+                    throw new IllegalArgumentException("命令已变更或已有结果，请重新检查任务状态");
+                }
+                desktopRetry = key;
+            }
+        }
+
+        public boolean consumeDesktopCommandRetry(String key) {
+            synchronized (task) {
+                if (!key.equals(desktopRetry)) return false;
+                desktopRetry = null;
+                return true;
+            }
+        }
+
         public void verifyToolResults() {
             verifyToolResults("");
         }
@@ -305,11 +338,12 @@ public class AsyncTaskCenter {
             synchronized (task) {
                 var pending = task.getCheckpoints().entrySet().stream()
                         .filter(entry -> entry.getKey().startsWith(prefix) && entry.getKey().contains("/tool/")
-                                && "STARTED".equals(entry.getValue().path("status").asText()))
+                                && !entry.getKey().equals(desktopRetry) && "STARTED".equals(entry.getValue().path("status").asText()))
                         .findFirst();
                 if (pending.isPresent()) {
-                    throw new IllegalStateException("需人工核对：工具 " + pending.get().getValue().path("name").asText()
-                            + " 已开始但无持久化结果，已停止自动续跑");
+                    var entry = pending.get();
+                    throw new UnconfirmedTool(entry.getKey(), entry.getValue().path("name").asText(),
+                            entry.getValue().path("command").asText(null));
                 }
             }
         }

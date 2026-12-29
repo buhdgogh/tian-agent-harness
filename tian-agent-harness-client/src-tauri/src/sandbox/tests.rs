@@ -655,3 +655,72 @@ fn agent_commands_and_file_tools_use_the_same_bound_directory() {
         assert!(!root.join("agent.txt").exists());
     });
 }
+
+#[cfg(windows)]
+#[test]
+fn agent_permission_modes_enforce_workspace_boundaries() {
+    use crate::commands::agent::PermissionMode;
+
+    for (mode, write, commands) in [
+        (PermissionMode::ViewOnly, false, false),
+        (PermissionMode::WorkspaceWrite, true, false),
+        (PermissionMode::Full, true, true),
+        (PermissionMode::Review, false, false),
+    ] {
+        let fixture = Fixture::new();
+        let root = fixture.workspace();
+        std::fs::write(root.join("inside.txt"), "original").unwrap();
+        tauri::async_runtime::block_on(async {
+            let workspace = Workspace::default().restricted_to(mode.access());
+            workspace
+                .bind_directory(workspace_path(root.clone()).unwrap())
+                .await
+                .unwrap();
+            let binding = workspace.prepare_for_agent().await.unwrap();
+            assert_eq!(
+                workspace
+                    .read_file(&binding.id, "inside.txt")
+                    .await
+                    .unwrap()
+                    .stdout,
+                "original"
+            );
+            assert!(
+                workspace
+                    .read_file(&binding.id, "../outside.txt")
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                workspace
+                    .replace_file(&binding.id, "inside.txt", "original", "edited")
+                    .await
+                    .is_ok(),
+                write
+            );
+            assert!(
+                workspace
+                    .replace_file(&binding.id, "../outside.txt", "original", "edited")
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join("inside.txt")).unwrap(),
+                if write { "edited" } else { "original" }
+            );
+            let output = workspace
+                .exec_with_timeout(&binding.id, "echo audited", 20, false)
+                .await;
+            if commands {
+                let output = output.unwrap();
+                assert_eq!(output.exit_code, 0);
+                assert!(output.stdout.contains("audited"));
+            } else {
+                assert_eq!(
+                    output.err().expect("命令必须被策略拒绝").code(),
+                    "workspace_access_denied"
+                );
+            }
+        });
+    }
+}

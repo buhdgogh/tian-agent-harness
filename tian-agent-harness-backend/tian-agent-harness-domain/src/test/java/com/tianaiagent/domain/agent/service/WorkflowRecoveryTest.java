@@ -111,6 +111,30 @@ class WorkflowRecoveryTest {
         verify(command, times(1)).call("{}");
     }
 
+    @Test
+    void desktopCommandNeedsExplicitRetryAndSavedReceiptIsNeverReplayed() {
+        var original = restart().attachDesktop("desktop", "alice", "chat", false);
+        var command = tool("TEST", "");
+        String args = "{\"command\":\"echo verified\"}";
+        when(command.call(args)).thenThrow(new ProcessCrash()).thenReturn("{\"ok\":true,\"exitCode\":0}");
+        String prefix = "desktop/role/TEST";
+        assertThrows(ProcessCrash.class, () -> new WorkflowStepCheckpoint(original, mapper, prefix).wrap(1, command).call(args));
+        original.detachDesktop();
+
+        var resumed = restart().attachDesktop("desktop", "alice", "chat", true);
+        var pending = assertThrows(AsyncTaskCenter.UnconfirmedTool.class, resumed::verifyToolResults);
+        assertEquals("echo verified", pending.command);
+        assertThrows(IllegalArgumentException.class, () -> resumed.allowDesktopCommandRetry(pending.key + "-other"));
+        verify(command, times(1)).call(args);
+        resumed.allowDesktopCommandRetry(pending.key);
+        resumed.verifyToolResults();
+        var step = new WorkflowStepCheckpoint(resumed, mapper, prefix);
+        assertEquals("{\"ok\":true,\"exitCode\":0}", step.wrap(1, command).call(args));
+        assertEquals("{\"ok\":true,\"exitCode\":0}", step.wrap(1, command).call(args));
+        assertThrows(IllegalArgumentException.class, () -> resumed.allowDesktopCommandRetry(pending.key));
+        verify(command, times(2)).call(args);
+    }
+
     private String crashDuringWorkflow(AsyncTaskCenter.TaskWork work) {
         var initial = restart();
         var submitted = initial.submit(TaskType.AGENT_WORKFLOW, "alice", Map.of(),

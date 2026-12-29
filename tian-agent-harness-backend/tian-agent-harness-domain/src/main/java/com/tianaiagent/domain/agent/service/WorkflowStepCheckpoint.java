@@ -77,9 +77,20 @@ final class WorkflowStepCheckpoint {
             var saved = context.checkpoint(key);
             if (saved != null) {
                 if ("RETURNED".equals(saved.path("status").asText())) return saved.get("result").asText(null);
-                throw new IllegalStateException("需人工核对工具执行结果：" + name);
+                if (!context.consumeDesktopCommandRetry(key)) {
+                    context.verifyToolResults(prefix + "/tool/");
+                    throw new IllegalStateException("需人工核对工具执行结果：" + name);
+                }
             }
             var operation = mapper.createObjectNode().put("name", name).put("status", "STARTED");
+            if ("TEST".equals(name) && prefix.startsWith("desktop/role/")) {
+                try {
+                    var command = mapper.readTree(arguments).path("command").asText();
+                    if (!command.isBlank()) operation.put("command", command);
+                } catch (com.fasterxml.jackson.core.JsonProcessingException malformed) {
+                    throw new IllegalArgumentException("测试命令参数无效", malformed);
+                }
+            }
             context.checkpoint(key, operation);
             String result = call.get();
             // Gateway timeouts and exceptions may occur after an external side effect.

@@ -191,6 +191,53 @@ def test_desktop_resume_reuses_success_receipt(tmp_path):
     asyncio.run(run())
 
 
+def test_desktop_uncertain_command_requires_explicit_retry(tmp_path):
+    async def run():
+        tasks = Tasks(tmp_path, 2)
+        bridge = WorkspaceBridge()
+        store = SimpleNamespace(append_turn=AsyncMock())
+        resources = SimpleNamespace(skill_context=lambda *_: "", attachment_context=lambda *_: "")
+        engine = Workflows(SimpleNamespace(workspace_reply_timeout=1, workflow_workers=2),
+                           store, tasks, None, resources, None, bridge)
+        engine.ask = AsyncMock(side_effect=['{"roles":["TEST"]}', '{"action":"TEST","text":"echo verified"}',
+                                           '{"action":"FINISH","summary":"通过"}', "测试完成"])
+        sent, confirmations = [], []
+
+        def output(run_id, disconnect=False, directory="C:/fixture"):
+            async def emit(event, payload):
+                if event == "workspace_confirmation":
+                    confirmations.append(payload)
+                if event == "workspace_request":
+                    request = payload["request"]
+                    sent.append(request["action"])
+                    if disconnect and request["action"] == "TEST":
+                        raise asyncio.CancelledError
+                    bridge.reply("alice", run_id, request["requestId"], True,
+                                 {"ok": True, "workspacePath": directory, "exitCode": 0})
+            return emit
+
+        first, resume, device = "a" * 32, "b" * 32, "c" * 64
+        with pytest.raises(asyncio.CancelledError):
+            await engine.desktop("alice", "general", ChatRequest(chatId="chat", message="只调用测试 Agent 运行测试"),
+                                 first, device, output(first, True))
+        engine.tasks = Tasks(tmp_path, 2)
+        request = ChatRequest(chatId="chat", message="/resume " + first)
+        with pytest.raises(HTTPException):
+            await engine.desktop("alice", "general", request, resume, device, output(resume))
+        assert sent == ["PREPARE", "TEST"]
+        assert confirmations[-1]["command"] == "echo verified"
+        key = confirmations[-1]["retryKey"]
+        with pytest.raises(HTTPException):
+            await engine.desktop("alice", "general", request, resume, device, output(resume, directory="C:/other"), key)
+        assert sent.count("TEST") == 1
+        await engine.desktop("alice", "general", request, resume, device, output(resume), key)
+        assert sent.count("TEST") == 2
+        assert engine.tasks.read(first)["checkpoints"][key]["state"] == "RETURNED"
+        store.append_turn.assert_awaited_once()
+
+    asyncio.run(run())
+
+
 def test_presets_mcp_and_run_audit(setup):
     def upstream(request):
         body = json.loads(request.content)

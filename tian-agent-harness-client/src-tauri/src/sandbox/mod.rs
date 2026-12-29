@@ -498,6 +498,7 @@ impl Workspace {
         id: &str,
         command: &str,
         test: bool,
+        on_authorization: impl FnOnce(bool),
     ) -> Result<ExecResult, SandboxError> {
         if command.trim().is_empty() || command.len() > 16_384 || command.contains('\0') {
             return Err(SandboxError::new(
@@ -505,8 +506,11 @@ impl Workspace {
                 "请输入不超过 16 KiB 的有效命令。",
             ));
         }
-        self.authorize(app, id, changes::Operation::Command(command))
-            .await?;
+        let authorization = self
+            .authorize(app, id, changes::Operation::Command(command))
+            .await;
+        on_authorization(authorization.is_ok());
+        authorization?;
         self.exec_with_timeout(id, command, if test { 90 } else { 20 }, false)
             .await
     }

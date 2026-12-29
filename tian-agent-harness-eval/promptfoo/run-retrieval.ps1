@@ -15,7 +15,7 @@ if (-not $base) { $base = 'http://127.0.0.1:8123/api' }
 $headers = @{ Authorization = "Bearer $token" }
 $encodedSpace = [Uri]::EscapeDataString($spaceId)
 $files = Invoke-RestMethod "$base/knowledge-base/files?spaceId=$encodedSpace" -Headers $headers
-$tests = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'tests/rag.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+$tests = Get-Content -LiteralPath (Join-Path $PSScriptRoot '../tests/rag.json') -Raw -Encoding UTF8 | ConvertFrom-Json
 
 $cases = foreach ($test in $tests) {
     $expectedIds = foreach ($name in ($test.vars.expectedEvidence.fileName | Select-Object -Unique)) {

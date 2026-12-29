@@ -3,16 +3,22 @@
 import asyncio
 import json
 import re
+import time
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
+from tian_harness.agent.audit import audit_event
 from tian_harness.api.auth import identify
 from tian_harness.api.contracts import space_scope, visible_id
 from tian_harness.config import Identity
 from tian_harness.knowledge.service import complete, evidence_prompt, object_answer
 from tian_harness.persistence.files import ID, fingerprint, stamp
+
+class UnconfirmedDesktopTool(HTTPException):
+    pass
+
 
 ROLE_ACTIONS = {"INSPECT": {"LIST", "READ"}, "EDIT": {"LIST", "READ", "WRITE", "REPLACE", "DELETE"},
                 "TEST": {"LIST", "READ", "TEST"}, "REVIEW": {"LIST", "READ"}}
@@ -115,10 +121,12 @@ class Workflows:
             self.tasks.checkpoint(item, "published", True)
         return {"answer": answer, "plan": plan, "steps": [dict(step, result=cp["step/" + step["id"]]) for step in plan]}
 
-    async def desktop(self, owner, scope, body, run_id, device, output):
+    async def desktop(self, owner, scope, body, run_id, device, output, retry_key=None):
         message = body.message.strip()
         resume = EXPLICIT_RESUME.fullmatch(message)
         requested_resume = bool(resume or RESUME.fullmatch(message))
+        if retry_key is not None and (not resume or not re.fullmatch(r"tool/TEST/\d{1,2}", retry_key)):
+            raise HTTPException(400, "仅允许通过明确的检查点重试待核对命令")
         if requested_resume:
             task = self.find_desktop(owner, scope, body.chatId, device, resume[1] if resume else None)
             args = task["input"]
@@ -138,8 +146,12 @@ class Workflows:
         self.tasks.active_desktop.add(task_id)
         cp = task["checkpoints"]
         try:
-            if any(value.get("state") == "STARTED" for key, value in cp.items() if key.startswith("tool/")):
-                raise HTTPException(409, "上次工具已启动但未收到持久化回执，请人工核对后再继续")
+            if requested_resume:
+                await output("workspace_checkpoint", {"id": task_id})
+            pending = cp.get(retry_key) if retry_key else None
+            if retry_key and (not pending or pending.get("state") != "STARTED" or pending.get("name") != "TEST"):
+                raise HTTPException(409, "命令已变更或已有结果，请重新检查任务状态")
+            await self.verify_desktop_tools(task, output, retry_key)
             self.tasks.state(task, "RUNNING", "恢复工作区任务" if requested_resume else "规划工作区任务", startedAt=stamp())
             if "roles" not in cp:
                 raw = await self.ask(owner, "为已授权的 Windows 项目操作选择最少角色，严格返回 JSON 对象 roles。"
@@ -160,13 +172,15 @@ class Workflows:
                 raise HTTPException(409, "请在原工作区目录续跑")
             if not requested_resume:
                 self.tasks.checkpoint(task, "directory", ready.get("workspacePath"))
+                if device and ready.get("workspacePath"):
+                    await output("workspace_checkpoint", {"id": task_id})
             skill = self.resources.skill_context(owner, args["skills"])
             context = self.resources.attachment_context(owner, scope, args["chat"])
             for index, role in enumerate(roles, 1):
                 if "role/" + role in cp:
                     continue
                 await output("thinking", {"step": index, "name": {"INSPECT":"勘查工作区","EDIT":"修改文件","TEST":"执行测试","REVIEW":"复核结果"}[role]})
-                text = await self.role(task, run_id, owner, selected, role, output, skill + "\n" + context)
+                text = await self.role(task, run_id, owner, selected, role, output, skill + "\n" + context, retry_key)
                 self.tasks.checkpoint(task, "role/" + role, text)
             if "summary" not in cp:
                 final = await self.ask(owner, "根据角色交接与工具回执，简洁总结实际修改、测试结论和失败。"
@@ -190,10 +204,27 @@ class Workflows:
                 self.tasks.checkpoint(task, "published", True)
             self.tasks.state(task, "COMPLETED", "已完成", 100, result=cp["summary"], finishedAt=stamp())
             await output("delta", {"text": cp["summary"]})
+        except Exception as error:
+            if not isinstance(error, UnconfirmedDesktopTool):
+                await self.verify_desktop_tools(task, output)
+            raise
         finally:
             self.tasks.active_desktop.discard(task_id)
             if task["status"] == "RUNNING":
                 self.tasks.state(task, "PENDING", "等待桌面会话恢复")
+
+    async def verify_desktop_tools(self, task, output, allowed_key=None):
+        for key, entry in task["checkpoints"].items():
+            if key == allowed_key or not key.startswith("tool/") or entry.get("state") != "STARTED":
+                continue
+            data = {"id": task["id"], "message": "工具已启动但缺少持久化回执，请先核对实际结果。"}
+            command = entry.get("command")
+            if entry.get("name") == "TEST":
+                command = command or task["checkpoints"].get("decision/" + key.removeprefix("tool/"), {}).get("text")
+                if isinstance(command, str) and command:
+                    data.update(retryKey=key, command=command)
+            await output("workspace_confirmation", data)
+            raise UnconfirmedDesktopTool(409, data["message"])
 
     def find_desktop(self, owner, scope, chat, device, task_id):
         if not device:
@@ -206,7 +237,7 @@ class Workflows:
             raise HTTPException(409, "没有匹配的待续跑任务，或存在多个任务。可使用 /resume <检查点 ID> 指定。")
         return rows[0]
 
-    async def role(self, task, run_id, owner, model, role, output, context):
+    async def role(self, task, run_id, owner, model, role, output, context, retry_key=None):
         cp = task["checkpoints"]
         prior_roles = {name.removeprefix("role/"): result for name, result in cp.items() if name.startswith("role/")}
         events = []
@@ -234,12 +265,15 @@ class Workflows:
             key = "tool/" + step
             stored = cp.get(key)
             digest = fingerprint(decision)
-            if stored:
-                if stored["state"] != "RETURNED" or stored["arguments"] != digest:
-                    raise HTTPException(409, "工具状态不一致，需要人工核对")
+            if stored and stored["arguments"] != digest:
+                raise HTTPException(409, "工具参数已变化，需要人工核对")
+            if stored and stored["state"] == "RETURNED":
                 result = stored["result"]
+            elif stored and not (key == retry_key and stored["state"] == "STARTED" and action == "TEST"):
+                raise HTTPException(409, "工具状态不一致，需要人工核对")
             else:
-                self.tasks.checkpoint(task, key, dict(state="STARTED", arguments=digest, name=action))
+                self.tasks.checkpoint(task, key, dict(state="STARTED", arguments=digest, name=action,
+                                                      command=decision.get("text") if action == "TEST" else None))
                 await output("tools", {"names": [action]})
                 result = await self.exchange(owner, run_id, role, action, output, decision)
                 self.tasks.checkpoint(task, key, dict(state="RETURNED", arguments=digest, name=action, result=result,
@@ -260,7 +294,27 @@ class Workflows:
         operation = dict(action=action, role=role, path=path, text=text, replacement=replacement, offset=0)
         minimum = 155 if action == "TEST" else 60 if action in {"WRITE", "REPLACE", "DELETE"} else 0
         timeout = max(minimum, self.settings.workspace_reply_timeout)
-        return await self.bridge.exchange(owner, run_id, True, operation, output, timeout)
+        started, clock = stamp(), time.monotonic()
+        try:
+            reply = await self.bridge.exchange(owner, run_id, True, operation, output, timeout)
+        except (asyncio.CancelledError, HTTPException) as error:
+            if action != "PREPARE":
+                reason = "RECEIPT_TIMEOUT" if isinstance(error, HTTPException) and error.status_code == 504 else "STREAM_ENDED"
+                audit_event("TOOL", "workspace_" + action.lower(), "UNCONFIRMED", started,
+                            int((time.monotonic() - clock) * 1000), reason=reason)
+            raise
+        elapsed = int((time.monotonic() - clock) * 1000)
+        authorization = reply.get("authorization")
+        if action in {"TEST", "PREPARE"} and authorization in {"APPROVED", "DENIED"}:
+            audit_event("TOOL", "workspace_target_authorize" if action == "PREPARE" else "workspace_command_authorize",
+                        authorization, started, elapsed, reason="RUN_SCOPE" if action == "PREPARE" else "SINGLE_OPERATION")
+        if action != "PREPARE":
+            status = "SUCCESS" if reply.get("ok") is True else "FAILED"
+            code = reply.get("exitCode")
+            reason = f"EXIT_CODE_{code}" if type(code) is int else reply.get("errorCode")
+            audit_event("TOOL", "workspace_" + action.lower(), status, started, elapsed,
+                        reason=reason if isinstance(reason, str) else None)
+        return reply
 
 
 def validate_plan(steps):

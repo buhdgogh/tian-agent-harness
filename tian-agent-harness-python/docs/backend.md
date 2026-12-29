@@ -80,7 +80,7 @@ Python 实现按模块组织。
 | --- | --- |
 | 对话与模型 | 账号隔离的会话、SSE、模型优先级与故障回退。支持 OpenAI 兼容、Anthropic、DashScope、Embedding 和配置后的 OpenCode CLI。 |
 | Agent 与任务 | 受限 ReAct、DAG 后台步骤、复核、模型和工具审计、任务查询与取消。Python 检查点支持服务端重启续跑。旧 Java 任务记录可查询，运行中的旧任务由原引擎继续处理。 |
-| 桌面工作区 | SSE 分发角色工具，Rust 继续执行 AppContainer 内的命令与文件操作。续跑沿用原账号、会话、设备和目录。未知执行结果需要人工核对。 |
+| 桌面工作区 | SSE 分发角色工具，Rust 继续执行 AppContainer 内的命令与文件操作。续跑沿用原账号、会话、设备、原模型设置和目录。已保存回执的工具直接通过检查点恢复。缺少命令回执时等待用户核对并重新授权。 |
 | Skills、Prompt 和附件 | Skill 正文与资源保存在目录，Prompt 使用原有表。附件与会话绑定，解析文本仅注入原会话。 |
 | 知识库与 Wiki | 文档入库、MinerU 与本地解析、分层索引、向量与关键词融合、MMR、引用、Wiki 编译和 RAG 评测。 |
 | MCP 与审计 | 远端工具发现和逐项授权、MCP 知识库接口、MySQL 审计与可选 ClickHouse 镜像。 |
@@ -101,4 +101,4 @@ MySQL 联调模式沿用 Java 的账号、会话、模型配置和已有知识�
 python -m pytest -q
 ```
 
-测试使用独立 SQLite 与模拟模型服务，覆盖对话协议、模型回退、账户隔离、可恢复工作流、知识库入库检索、Wiki、RAG 评测、附件、Skills、MCP 和审计。测试无需真实模型密钥。
+测试使用独立 SQLite 与模拟模型服务，覆盖对话协议、模型回退、账户隔离、可恢复工作流、知识库入库检索、Wiki、RAG 评测、附件、Skills、MCP 和审计。测试无需真实模型密钥。桌面工作区 Trace 记录命令授权决策、执行结果和缺少回执时的待核对状态。通过 HTTP 运行独立评测的方式见[评测 README](../../tian-agent-harness-eval/README.md)。

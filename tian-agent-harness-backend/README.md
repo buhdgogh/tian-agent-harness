@@ -111,7 +111,7 @@ java '-XX:ErrorFile=logs/hs_err_pid%p.log' '-XX:ReplayDataFile=logs/replay_pid%p
 
 同一个 `trace_id` 关联入口请求、子 Agent、工作流、模型调用和工具事件。事件记录状态、耗时、Token 及工具参数摘要。ClickHouse 暂时不可用时，新运行先保存到数据目录下的 `agent-trace-pending`，服务恢复后自动补写。已有 MySQL 或文件审计仍可查询。设置 `CLICKHOUSE_TRACE_ENABLED=false` 可启用原审计存储。
 
-桌面端在「运行日志」里打开「查看 Trace 调用链」，可按角色查看调用和 Token。也可使用按账号授权的 `GET /api/agent-runs/trace/{traceId}` 查询调用链，或通过 ClickHouse 查询明细：
+桌面工作区的命令授权与执行结果写入 Trace，缺少回执的命令会等待核对，恢复时不会自动重复执行。桌面端在「运行日志」里打开「查看 Trace 调用链」，可按角色查看调用和 Token。也可使用按账号授权的 `GET /api/agent-runs/trace/{traceId}` 查询调用链，或通过 ClickHouse 查询明细：
 
 ```sql
 SELECT run_id, parent_run_id, kind, name, status, elapsed_ms, input_tokens, output_tokens
@@ -352,7 +352,7 @@ Invoke-RestMethod 'http://127.0.0.1:8123/api/ai/harness' -Headers $headers
 
 配置与报告按账号保存在 `${TIAN_DATA_DIR:-tmp}/harness-revisions`，文件名为账号摘要，单后端进程写入、原子替换；每账号最多 100 个版本。历史报告只保存合成用例的结果和指标，不收集用户会话或附件作为优化训练数据。模型参数、工具实现、权限、凭据、路由、安全规则及评测标准不属于本版可修改范围。候选通过这个小型用例集，只说明覆盖范围内的结果，不能证明所有真实任务都会提升；增加能力范围时须先增加对应任务与产物检查。
 
-项目已有 `../tian-agent-harness-eval` 中的 Promptfoo Provider 和 chat/agent/RAG 用例，可继续作为完整系统的额外回归。Promptfoo/DeepEval 能负责调度、对比、断言和报告，但业务问题、参考答案、工具结果与产物检查仍需维护。本版自动发布使用后端固定评测器，不启动 Node/Python 子进程，也不接受客户端上传的分数作为发布依据。修改评测内容应更新服务端用例及套件版本，并补充对应测试。
+项目的[独立评测目录](../tian-agent-harness-eval/README.md)提供 Python HTTP、Promptfoo、Ragas 和 DeepEval 入口，可用同一套 HTTP 流程测试服务，并将结果按时间归档到本地总览。本版自动发布使用后端固定评测器，不启动 Node/Python 子进程，也不接受客户端上传的分数作为发布依据。修改评测内容应更新服务端用例及套件版本，并补充对应测试。
 
 ## Agent 中间件统一装配
 

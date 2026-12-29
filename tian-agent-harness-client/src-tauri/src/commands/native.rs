@@ -133,7 +133,15 @@ pub async fn exec_in_sandbox(
         let binding = workspace.prepare_for_agent().await?;
         let _lease = workspace.lease()?;
         workspace
-            .exec_approved(&app, &binding.id, &cmd, false)
+            .exec_approved(&app, &binding.id, &cmd, false, |approved| {
+                audit.record(
+                    "sandbox",
+                    "workspace_command_authorize",
+                    if approved { "approved" } else { "denied" },
+                    start,
+                    None,
+                );
+            })
             .await
     }
     .await;

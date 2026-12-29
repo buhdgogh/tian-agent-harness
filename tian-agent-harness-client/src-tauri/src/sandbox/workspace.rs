@@ -121,7 +121,21 @@ impl WorkspaceCall {
             None,
             Some(&self.run_id),
         );
-        let result = self.request.execute(manager, id, app, journal).await;
+        let mut authorization = None;
+        let result = self
+            .request
+            .execute(manager, id, app, journal, |approved| {
+                authorization = Some(if approved { "APPROVED" } else { "DENIED" });
+                audit.record_traced(
+                    "sandbox",
+                    "workspace_command_authorize",
+                    if approved { "approved" } else { "denied" },
+                    start,
+                    None,
+                    Some(&self.run_id),
+                );
+            })
+            .await;
         let outcome = match &result {
             Ok(payload) if payload["ok"] == true => "ok",
             Ok(_) => "nonzero_exit",
@@ -135,13 +149,17 @@ impl WorkspaceCall {
             None,
             Some(&self.run_id),
         );
-        result.unwrap_or_else(|error| {
+        let mut reply = result.unwrap_or_else(|error| {
             json!({
                 "ok": false,
                 "errorCode": error.code().to_ascii_uppercase(),
                 "message": error.to_string(),
             })
-        })
+        });
+        if let Some(decision) = authorization {
+            reply["authorization"] = json!(decision);
+        }
+        reply
     }
 }
 
@@ -161,6 +179,7 @@ impl Request {
         id: &str,
         app: &tauri::AppHandle,
         journal: &Journal,
+        on_authorization: impl FnOnce(bool),
     ) -> Result<Value, SandboxError> {
         if !self.allowed() {
             return Err(SandboxError::new(
@@ -217,7 +236,9 @@ impl Request {
                 Ok(json!({"ok": true}))
             }
             Action::Test => {
-                let result = manager.exec_approved(app, id, text, true).await?;
+                let result = manager
+                    .exec_approved(app, id, text, true, on_authorization)
+                    .await?;
                 let (stdout, stdout_clipped) = bounded(&result.stdout, 6_000);
                 let (stderr, stderr_clipped) = bounded(&result.stderr, 6_000);
                 Ok(json!({

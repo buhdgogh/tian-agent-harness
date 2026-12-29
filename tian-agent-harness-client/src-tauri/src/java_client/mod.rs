@@ -437,6 +437,8 @@ impl JavaClient {
         payload: &impl Serialize,
         workspace: Option<Arc<Workspace>>,
         workspace_device: Option<&str>,
+        retry_operation: Option<&str>,
+        target_authorized: bool,
         execution: Option<(&tauri::AppHandle, &crate::sandbox::changes::Journal)>,
         mut emit: impl FnMut(&str, Value) -> Result<(), JavaError>,
     ) -> Result<(), JavaError> {
@@ -455,6 +457,9 @@ impl JavaClient {
         }
         if let Some(device) = workspace_device {
             request = request.header("X-Tian-Workspace-Device", device);
+        }
+        if let Some(key) = retry_operation {
+            request = request.header("X-Tian-Retry-Operation", key);
         }
         let response = request
             .header("Accept", "text/event-stream")
@@ -541,7 +546,10 @@ impl JavaClient {
                                             let workspace_path =
                                                 serde_json::json!(&info)["workspacePath"].clone();
                                             emit("workspace_ready", serde_json::json!(info))?;
-                                            serde_json::json!({ "ok": true, "workspacePath": workspace_path })
+                                            serde_json::json!({
+                                                "ok": true, "workspacePath": workspace_path,
+                                                "authorization": if target_authorized { Some("APPROVED") } else { None }
+                                            })
                                         }
                                         Err(error) => {
                                             preparation_error = Some(error);
@@ -876,6 +884,8 @@ mod tests {
                     &serde_json::json!({ "localWorkspace": false }),
                     None,
                     None,
+                    None,
+                    false,
                     None,
                     |kind, payload| {
                         events.push((kind.to_string(), payload));

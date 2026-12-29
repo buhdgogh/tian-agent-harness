@@ -26,4 +26,4 @@ defaultTest:
             && typeof source.documentId === 'string' && source.documentId.length > 0
             && typeof source.text === 'string' && source.text.includes(fact)));
 
-tests: file://./tests/rag.json
+tests: file://../tests/rag.json

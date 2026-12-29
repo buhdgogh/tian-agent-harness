@@ -25,6 +25,19 @@ export const saveWorkbenchSession = (scope: string, snapshot: SessionSnapshot): 
 export const deleteWorkbenchSession = (scope: string, sessionId: string): Promise<void> =>
   invoke('delete_workbench_session', { scope, sessionId })
 export type ChatOutcome = 'completed' | 'failed' | 'stopped' | 'incomplete'
+export interface WorkspaceRecovery {
+  id: string
+  requestId: string
+  permissionMode?: PermissionMode
+  modelProviderId?: string
+  target?: WorkspaceTargetRequest
+  confirmation?: { message: string; retryKey?: string; command?: string }
+}
+export interface WorkspaceAuthorization extends WorkspaceAccess {
+  status: string
+  path?: string
+  validity: 'run'
+}
 export interface ModelUsage {
   inputTokens?: number | null
   outputTokens?: number | null
@@ -85,6 +98,8 @@ export interface ChatMessage {
   targetWorkspace?: WorkspaceExecution
   outputDirectory?: string
   cleanupWarning?: string
+  recovery?: WorkspaceRecovery
+  workspaceAuthorization?: WorkspaceAuthorization
   outcome?: ChatOutcome
   outcomeDetail?: string
   elapsedMs?: number
@@ -106,10 +121,14 @@ export interface ChatRequest {
   knowledgeOnly?: boolean
   permissionMode?: PermissionMode
   targetWorkspace?: WorkspaceTargetRequest
+  retryOperation?: string
   recentRequests?: string[]
   recentMessages?: { role: 'user' | 'assistant'; content: string }[]
 }
 export type AgentEvent =
+  | { event: 'workspace_checkpoint'; data: { id: string } }
+  | { event: 'workspace_confirmation'; data: { id: string; message: string; retryKey?: string; command?: string } }
+  | { event: 'workspace_authorization'; data: WorkspaceAuthorization }
   | { event: 'workspace_ready'; data: import('./sandbox').SandboxInfo }
   | { event: 'workspace_changes'; data: WorkspaceChanges }
   | { event: 'workspace_tool'; data: WorkspaceToolCall }

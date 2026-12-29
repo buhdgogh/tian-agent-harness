@@ -4,7 +4,7 @@ Tian 是一个用于智能问答、任务编排和工具调用的 AI Agent 工�
 
 ## Windows 桌面版 v0.1.1
 
-安装 Windows x64 版本后，在左下角「设置 → 服务连接」填写后端地址和访问令牌。常用地址为 Java 的 `http://127.0.0.1:8123/api/` 或 Python 的 `http://127.0.0.1:18080/api/`。 [GitHub 发版页面](https://github.com/buhdgogh/tian-ai-agent/releases/tag/v0.1.1)
+安装 Windows x64 版本后，在左下角「设置 → 服务连接」填写后端地址和访问令牌。常用地址为 Java 的 `http://127.0.0.1:8123/api/` 或 Python 的 `http://127.0.0.1:18080/api/`。 [GitHub 发版页面](https://github.com/buhdgogh/tian-agent-harness/releases/tag/v0.1.1)
 
 - 侧栏「知识库」直接进入问答，选库后即可提问。右上角可导入文件并跟踪逐文件索引进度，顶部可切换 Wiki。文档管理支持筛选、勾选和批量删除。
 - 输入框提供仅可查看、工作区内可修改、完全权限和帮我审查四种模式。Agent 回复中显示文件改动摘要、逐文件差异和实际测试结果，支持撤销本轮文件改动。
@@ -33,7 +33,7 @@ Tian-Agent-Harness-main/
 │   ├── src/                      桌面页面、路由和 Tauri 调用封装
 │   └── src-tauri/                Windows 沙箱、后端客户端、SQLx 持久化和打包配置
 ├── tian-agent-harness-python/          Python FastAPI 后端
-├── tian-agent-harness-eval/            Agent 与 RAG 评估
+├── tian-agent-harness-eval/            HTTP、Promptfoo、Ragas、DeepEval 和评测报告
 └── tian-agent-harness-backend/         Java 21、Spring Boot 3.5、Spring AI 1.0
     ├── tian-agent-harness-api/         HTTP 和 MCP 请求、响应契约
     ├── tian-agent-harness-app/         Spring Boot 启动类、Bean 装配与运行配置
@@ -57,6 +57,10 @@ Tian-Agent-Harness-main/
 | Milvus | 可选的知识库和长期记忆存储。叶子 Chunk 和长期记忆分别写入独立集合，默认使用 SQLite。 |
 | Redis | 上传限流、RAG 语义缓存，以及可导入的旧版会话历史。 |
 | 文件系统或 OSS | 原始上传文件。解析后的 Markdown 和编译后的 Wiki 版本保存在配置的本地目录。 |
+
+## 开发协作
+
+根目录的 `AGENTS.md` 是本地协作指南，涵盖全仓结构、测试和边界约定。仓库内可直接查阅 [Java 模块 AGENTS.md](tian-agent-harness-backend/AGENTS.md) 和 [评测模块 AGENTS.md](tian-agent-harness-eval/AGENTS.md)。
 
 ## 开发环境
 
@@ -156,6 +160,10 @@ npm run tauri dev
 
 Agent 根据任务自动选择勘查、修改、测试和复核步骤。原生文件工具按所选权限直接处理工作区。运行命令或测试时选择「完全权限」并确认，命令在新的 AppContainer 进程中运行，项目目录对该进程以只读方式开放。可使用 `/ls`、`/read 路径`、`/write 路径`（换行输入正文）或 `/exec echo hello`。
 
+工作区任务中断后，原会话会显示「已中断」「可继续」或「需要确认」。续跑沿用原设备与工作区，跳过已保存回执的步骤。命令可能已经执行而回执缺失时，核对后可明确选择重试，并重新确认命令授权。
+
+跨工作区授权显示目标目录、读写范围和命令权限，仅本轮有效。每条沙箱命令单独确认，提示包含完整命令和目录。确认窗口为 40 秒。授权决策及执行结果可在会话运行日志和桌面诊断中排查。 [桌面工作区与续跑说明](tian-agent-harness-client/README.md#工作区授权与任务恢复)
+
 ### 跨端历史和桌面存储
 
 使用同一 Java 服务和账号，在桌面端点击「同步历史」即可打开 Web 中的共享会话。继续对话时沿用原会话 ID 和知识库范围。普通 Agent 和知识库回复由 Java 写入共享历史，回到 Web 刷新对应会话即可查看。沙箱回执、目录绑定和授权保存在本机。
@@ -204,6 +212,26 @@ Windows 应用运行需要 WebView2，工作区命令使用系统 AppContainer�
 - **对外提供知识库工具**。启用 `doc-mcp.enabled` 时，外部客户端可连接 `POST /api/mcp`，调用空间列表、混合检索、带来源问答、Chunk 上下文和空间状态。请求使用管理员或专用 MCP 访问令牌。
 
 工作台访问令牌用于识别本系统账号。模型 API Key 和远程 MCP Bearer Token 分别用于向对应外部服务鉴权。备份数据库时，也要保留后端数据目录下的 `model-settings/storage.key`。
+
+## 运行评测
+
+在 `tian-agent-harness-eval` 目录执行。先启动测试后端，填写评测账号令牌。Java 默认端口为 `8123`，Python 默认端口为 `18080`。
+
+```powershell
+$env:TIAN_EVAL_BASE_URL = 'http://127.0.0.1:8123/api'
+$env:TIAN_EVAL_TOKEN = Read-Host '评测账号访问令牌' -MaskInput
+```
+
+| 入口 | 运行方式 | 评测内容 |
+| --- | --- | --- |
+| Python HTTP | `python -X utf8 evaluate.py` | 健康检查、鉴权、可选的 Agent SSE/Trace 与检索。 |
+| [Promptfoo](tian-agent-harness-eval/promptfoo/README.md) | `python -X utf8 promptfoo/run.py chat`，或将 `chat` 改成 `agent`、`rag` | 普通对话、Agent 路由、知识库回答与引用。需 Node.js 和 npm。 |
+| [Ragas](tian-agent-harness-eval/ragas/README.md) | 安装 `ragas/requirements.txt` 后运行 `python -X utf8 ragas/run.py` | 文档精确率、召回率和可选的 Faithfulness。 |
+| [DeepEval](tian-agent-harness-eval/deepeval/README.md) | 安装 `deepeval/requirements.txt` 后运行 `python -X utf8 deepeval/run.py` | Agent 精确文本、JSON 结构与字段值、模型 Trace。 |
+
+知识库用例需要先导入评测样本文档、等待索引完成，并设置 `TIAN_EVAL_SPACE_ID`。模型类用例使用评测账号已启用的模型。Ragas 的 Faithfulness 另需配置裁判模型。 [评测准备和完整命令](tian-agent-harness-eval/README.md)
+
+各评测入口会按完成时间归档到 `tian-agent-harness-eval/results/history/`，并刷新本地 `tian-agent-harness-eval/index.html`。在浏览器打开总览可按框架查看历史、通过率、指标和单轮报告。也可以运行 `python -X utf8 overview.py` 刷新已有记录。
 
 ## 常用接口
 

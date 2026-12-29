@@ -6,7 +6,7 @@ import { STANDALONE_WORKSPACE, useWorkspaceStore } from './workspace'
 
 import { reconcileHistory } from './sessionHistory'
 
-interface SessionRun { id: string; polling: AbortController; local: boolean; phase: string }
+interface SessionRun { id: string; messageId: string; polling: AbortController; local: boolean; phase: string }
 
 export const useSessionStore = defineStore('chat-sessions', () => {
   const sessions = ref<Session[]>([])
